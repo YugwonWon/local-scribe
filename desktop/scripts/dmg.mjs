@@ -9,8 +9,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { notarize } from "./lib/notarize.mjs";
-import { loadSigning, withoutTeam } from "./lib/signing.mjs";
+import { notarize, notaryLogin } from "./lib/notarize.mjs";
+import { codesign, loadSigning, useIdentity, withoutTeam } from "./lib/signing.mjs";
 import { changedSince, git } from "./lib/source.mjs";
 
 const desktop = path.resolve(import.meta.dirname, "..");
@@ -55,8 +55,9 @@ try {
 
   const signing = loadSigning(desktop);
   if (!withoutTeam(signing)) {
-    run("codesign", ["--force", "--sign", signing.identity, "--timestamp", made]);
-    notarize(made, made, signing.notaryProfile);
+    useIdentity(repo, signing);
+    codesign(signing.identity, null, [made], { runtime: false });
+    notarize(made, made, notaryLogin(repo, signing.notaryProfile));
   }
 
   // 받는 사람이 여는 것과 같은 결과인지 본다.
@@ -65,6 +66,10 @@ try {
     const inside = path.join(opened, "LocalScribe.app");
     verify(inside);
     if (identityOf(inside) !== identityOf(app)) throw new Error("dmg에 든 앱의 서명이 만든 앱과 다릅니다.");
+    if (!withoutTeam(signing)) {
+      run("xcrun", ["stapler", "validate", inside]);
+      run("spctl", ["--assess", "--type", "execute", "--verbose=2", inside]); // 받은 사람의 macOS가 하는 판단
+    }
     if (fs.readlinkSync(path.join(opened, "Applications")) !== "/Applications") throw new Error("응용 프로그램 폴더 바로 가기가 잘못되었습니다.");
   } finally {
     run("hdiutil", ["detach", "-quiet", opened]);

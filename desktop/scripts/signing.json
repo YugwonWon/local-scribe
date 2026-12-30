@@ -1,6 +1,5 @@
 {
-  "identity": "25551140F90529A5FD3052EE2DE3AE76E0E682AC",
-  "selfSigned": true,
-  "teamId": "not set",
-  "notaryProfile": "none"
+  "identity": "A09F5D4B64014599917977C47E109BE9E7548E08",
+  "teamId": "Q7M84Y885R",
+  "notaryProfile": "localscribe"
 }

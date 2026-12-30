@@ -6,8 +6,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { machOFiles } from "./lib/macho.mjs";
-import { notarize } from "./lib/notarize.mjs";
-import { assertIdentityInKeychain, codesign, loadSigning, openKeychain, withoutTeam } from "./lib/signing.mjs";
+import { assertNotaryLogin, notarize, notaryLogin } from "./lib/notarize.mjs";
+import { codesign, loadSigning, useIdentity, withoutTeam } from "./lib/signing.mjs";
 import { git } from "./lib/source.mjs";
 
 const desktop = path.resolve(import.meta.dirname, "..");
@@ -15,10 +15,10 @@ const repo = path.resolve(desktop, "..");
 const apiTree = path.join(desktop, "build", "api");
 const desktopPkg = JSON.parse(fs.readFileSync(path.join(desktop, "package.json"), "utf8"));
 
-// 서명 신원은 빌드 전에 확인한다. 끝에서 알면 그때까지의 시간이 날아간다.
+// 서명과 공증을 할 수 있는지 빌드 전에 확인한다. 끝에서 알면 그때까지의 시간이 날아간다.
 const signing = loadSigning(desktop);
-if (signing.selfSigned) openKeychain(repo, signing.identity);
-else assertIdentityInKeychain(signing.identity);
+useIdentity(repo, signing);
+if (!withoutTeam(signing)) assertNotaryLogin(notaryLogin(repo, signing.notaryProfile));
 
 function run(cmd, args, cwd = repo, extraEnv = {}) {
   console.log(`$ ${cmd} ${args.join(" ")}`);
@@ -162,7 +162,7 @@ if (!withoutTeam(signing)) {
   const zip = path.join(desktop, "out", "LocalScribe.zip");
   run("ditto", ["-c", "-k", "--keepParent", appPath, zip], desktop);
   try {
-    notarize(zip, appPath, signing.notaryProfile);
+    notarize(zip, appPath, notaryLogin(repo, signing.notaryProfile));
   } finally {
     fs.rmSync(zip, { force: true });
   }

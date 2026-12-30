@@ -20,12 +20,13 @@ export const AD_HOC = "-";
  * macOS는 마이크·시스템 오디오 권한을 앱의 신원에 묶어 기억한다. ad-hoc이면 신원이 빌드마다 바뀌어서, 업데이트한 뒤
  * 권한이 켜져 보이는데도 소리가 들어오지 않을 수 있다. 같은 열쇠로 서명하면 버전이 바뀌어도 신원이 같다.
  *
- * Apple 개발자 인증서가 아니라서 받은 사람은 버전마다 한 번 "그래도 열기"를 눌러야 한다. 인증서가 생기면
- * signing.json에 지문·teamId·notaryProfile을 적고 `selfSigned`를 지운다. 그러면 공증까지 이어진다.
+ * Apple 인증서가 없을 때 쓴다. 받은 사람은 버전마다 한 번 "그래도 열기"를 눌러야 한다.
  */
 export const KEY_FILE = path.join(".tools", "signing", "localscribe.pem");
-/** openKeychain이 만든 임시 HOME. codesign은 HOME 아래의 설정에서 키체인을 찾는다. */
-let keyHome = null;
+/** Apple의 Developer ID 인증서. 개인 키와 인증서를 이어 붙인 파일이다. 만드는 방법은 docs/DEVELOPMENT.md에 있다. */
+export const APPLE_KEY_FILE = path.join(".tools", "signing", "developer-id.pem");
+/** openKeychain이 연 키체인: `{ home, selfSigned }`. codesign은 HOME 아래의 설정에서 키체인을 찾는다. */
+let opened = null;
 
 /** scripts/signing.json을 읽고 모양을 확인한다. 없거나 어긋나면 던진다. ad-hoc으로 조용히 넘어가지 않는다. */
 export function loadSigning(desktopDir) {
@@ -47,19 +48,27 @@ export function loadSigning(desktopDir) {
 /** Apple 팀 ID·hardened runtime·공증이 없는 서명인가 */
 export const withoutTeam = (signing) => signing.identity === AD_HOC || signing.selfSigned === true;
 
+/** 서명할 준비를 한다. 열쇠 파일이 있으면 그것을, 없으면 로그인 키체인에 있는 Apple 인증서를 쓴다. */
+export function useIdentity(repo, signing) {
+  if (signing.identity === AD_HOC) return;
+  if (signing.selfSigned || fs.existsSync(path.join(repo, APPLE_KEY_FILE))) openKeychain(repo, signing);
+  else assertIdentityInKeychain(signing.identity);
+}
+
 /**
  * 서명 열쇠를 이번 빌드에만 쓸 키체인에 넣는다. 돌려주는 함수를 부르거나 프로그램이 끝나면 지운다.
  * 사용자의 키체인과 검색 목록은 건드리지 않는다 — `security`와 codesign을 임시 HOME으로 돌린다.
  */
-export function openKeychain(repo, identity) {
-  const key = path.join(repo, KEY_FILE);
+export function openKeychain(repo, { identity, teamId, selfSigned = false }) {
+  const key = path.join(repo, selfSigned ? KEY_FILE : APPLE_KEY_FILE);
   if (!fs.existsSync(key)) {
-    throw new Error(`서명 열쇠가 없다: ${key}\n다른 Mac에 있으면 복사해 온다. 새로 만들려면 node desktop/scripts/make-signing-key.mjs`);
+    const create = selfSigned ? "새로 만들려면 node desktop/scripts/make-signing-key.mjs" : "만드는 방법은 docs/DEVELOPMENT.md에 있다.";
+    throw new Error(`서명 열쇠가 없다: ${key}\n다른 Mac에 있으면 복사해 온다. ${create}`);
   }
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "localscribe-signing-"));
   const close = () => {
     fs.rmSync(home, { recursive: true, force: true });
-    if (keyHome === home) keyHome = null;
+    if (opened?.home === home) opened = null;
   };
   process.on("exit", close);
   try {
@@ -80,12 +89,29 @@ export function openKeychain(repo, identity) {
     if (!run("security", "find-identity", "-p", "codesigning", keychain).includes(identity)) {
       throw new Error(`서명 열쇠가 signing.json의 지문(${identity})과 다르다: ${key}`);
     }
+    if (!selfSigned) assertAppleTeam(identity, teamId, home);
   } catch (e) {
     close();
     throw e;
   }
-  keyHome = home;
+  opened = { home, selfSigned };
   return close;
+}
+
+/**
+ * 파일 하나를 서명해 보고 우리 팀의 Apple 서명인지 본다. 아니면 몇 분 뒤 공증에서야 거절된다.
+ * 중간 인증서를 찾는 것은 trustd이고, trustd는 임시 키체인이 아니라 로그인 키체인을 본다.
+ */
+function assertAppleTeam(identity, teamId, home) {
+  const sample = path.join(home, "sample");
+  fs.writeFileSync(sample, "LocalScribe");
+  const env = { ...process.env, HOME: home };
+  const signed = spawnSync("codesign", ["--sign", identity, "--timestamp=none", sample], { encoding: "utf8", env });
+  const shown = spawnSync("codesign", ["--display", "--verbose=2", sample], { encoding: "utf8", env });
+  if (signed.status === 0 && shown.stderr.includes(`TeamIdentifier=${teamId}\n`)) return;
+  throw new Error(
+    `Apple 팀 ${teamId}의 서명을 만들지 못한다. 인증서의 기한과 로그인 키체인의 중간 인증서(DeveloperIDG2CA.cer)를 확인한다.\n${signed.stderr.trim()}`,
+  );
 }
 
 /** 그 지문이 이 키체인에 있는지. 없으면 빌드를 시작하기 전에 멈춘다. */
@@ -111,12 +137,12 @@ export function codesign(identity, entitlements, targets, { runtime = true, extr
   const args = ["--force", "--sign", identity];
   // ad-hoc과 직접 만든 열쇠에는 팀이 없다. hardened runtime을 켜면 library validation이 같은 팀의 라이브러리를 찾다가
   // postgres의 확장(pgvector·pg_bigm)을 거부한다. 시각 도장도 Apple 인증서가 있어야 찍힌다.
-  if (keyHome !== null) args.push("--timestamp=none");
+  if (opened?.selfSigned) args.push("--timestamp=none");
   else if (identity !== AD_HOC) {
     if (runtime) args.push("--options", "runtime");
     args.push("--timestamp");
   }
   if (entitlements !== null) args.push("--entitlements", entitlements);
   args.push(...extra, ...targets);
-  execFileSync("codesign", args, keyHome === null ? { stdio: "inherit" } : { stdio: "inherit", env: { ...process.env, HOME: keyHome } });
+  execFileSync("codesign", args, opened === null ? { stdio: "inherit" } : { stdio: "inherit", env: { ...process.env, HOME: opened.home } });
 }

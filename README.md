@@ -96,10 +96,7 @@ Also:
 
 1. [Download LocalScribe.dmg](https://github.com/YugwonWon/local-scribe/releases/latest/download/LocalScribe.dmg) and open it.
 2. Drag **LocalScribe** onto **Applications**.
-3. Open LocalScribe from the Applications folder. macOS says it was not opened. Click **Done**, not *Move to Trash*.
-4. Open **System Settings → Privacy & Security**, scroll to the bottom and click **Open Anyway**.
-
-Steps 3 and 4 are needed once per version, because the app isn't signed with an Apple developer certificate. **Open Anyway** appears for about an hour after step 3.
+3. Open LocalScribe from the Applications folder. The first time, macOS asks whether you want to open an app from the internet. Click **Open**.
 
 The same file works in English and Korean. The app starts in Korean on a Korean Mac and in English everywhere else. You can change this in **Settings → General → Display language**.
 
@@ -206,8 +203,6 @@ To free up space without uninstalling, delete the models you don't use in **Sett
 
 | Problem | What to do |
 |---|---|
-| **Open Anyway** isn't there | Open the app once more, then go straight to System Settings. |
-| The app still doesn't open after **Open Anyway** | Check that you downloaded it from this page, then run `xattr -dr com.apple.quarantine /Applications/LocalScribe.app` in Terminal and open it again. |
 | A meeting keeps waiting | The models are probably still downloading. See **Settings → Models**. |
 | **Standard** can't be selected | It needs macOS 26. Use **Light**. |
 | The other side of a call is missing | Turn on **Also record system audio** when you start the meeting, and allow it when macOS asks. |

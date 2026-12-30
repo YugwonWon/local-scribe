@@ -73,11 +73,41 @@ pnpm dmg              # also desktop/out/release/LocalScribe.dmg
 
 ### Signing
 
-macOS ties microphone and system audio permissions to the key the app was signed with, so every version has to be signed with the same key.
+macOS ties microphone and system audio permissions to whoever signed the app. If a version is signed by someone else, people have to allow them again.
 
-- The key is in `.tools/signing/localscribe.pem`. It is not in the repository. Keep a copy somewhere safe: with a new key, everyone has to allow the permissions again after the next update.
-- In a fork, make your own key once with `node desktop/scripts/make-signing-key.mjs`, and change the app ID in `desktop/electron-builder.yml`.
-- This is not an Apple developer certificate. People who download the app have to click **Open Anyway** once per version. With an Apple certificate, put its fingerprint, team ID and notarytool profile in `desktop/scripts/signing.json` and remove `selfSigned`. The same commands then notarize the app as well.
+LocalScribe is signed with an Apple Developer ID certificate and notarized by Apple. `desktop/scripts/signing.json` holds the certificate's SHA-1 fingerprint, the team ID and the name of the notarytool profile. None of these are secret. The key itself is in `.tools/signing/developer-id.pem`, which is not in the repository. Keep a copy somewhere safe.
+
+The certificate is valid until January 2028. Versions signed before then keep working. For new ones, repeat steps 1 to 3 below and change the fingerprint. The permissions stay, because the team is the same.
+
+To set this up with your own Apple Developer account:
+
+1. Make a key and a certificate request.
+
+   ```sh
+   openssl req -new -newkey rsa:2048 -nodes -subj "/CN=LocalScribe" \
+     -keyout .tools/signing/developer-id.key -out LocalScribe.certSigningRequest
+   ```
+
+2. At [developer.apple.com](https://developer.apple.com/account/resources/certificates/add), add a **Developer ID Application** certificate with that request and download it.
+3. Put the key and the certificate in one file, and add [Apple's intermediate certificate](https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer) to your login keychain.
+
+   ```sh
+   (cat .tools/signing/developer-id.key
+    openssl x509 -inform der -in developerID_application.cer) > .tools/signing/developer-id.pem
+   security add-certificates DeveloperIDG2CA.cer
+   ```
+
+4. Give notarytool a login. In App Store Connect, under **Users and Access › Integrations**, make a team key with the **Developer** role. Put the `.p8` file in `.tools/signing` with a `notary.json` next to it:
+
+   ```json
+   { "key": "AuthKey_ABCDE12345.p8", "keyId": "ABCDE12345", "issuer": "00000000-0000-0000-0000-000000000000" }
+   ```
+
+   Without `notary.json`, the build uses the keychain profile named in `signing.json` (`xcrun notarytool store-credentials localscribe`). macOS can't read that one while the screen is locked.
+
+A certificate in your login keychain works too. In a fork, change the app ID in `desktop/electron-builder.yml` as well.
+
+Without an Apple account, run `node desktop/scripts/make-signing-key.mjs` once. It makes a key of your own and writes it to `signing.json`. Use the same key for every version. People who download that app have to click **Open Anyway** in System Settings once per version.
 
 ## Release
 

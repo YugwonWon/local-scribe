@@ -1,7 +1,7 @@
 {
   "name": "localscribe-desktop",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "Apache-2.0",
   "description": "LocalScribe macOS app. Runs the local API as a child process and loads the screens it serves.",
   "main": "dist/main.js",
