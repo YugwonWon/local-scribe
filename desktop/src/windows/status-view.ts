@@ -1,0 +1,495 @@
+import { CAUSES, causeIn } from "../diagnostics/causes";
+import {
+  EMBED_WRITER,
+  isStalled,
+  readinessErrorCode,
+  readinessErrorMessage,
+  STALL_MS,
+  type ReadinessEntry,
+} from "../services/model-readiness";
+import { restartRefused } from "../services/supervisor";
+import { causeOf, hintForDetail, HINTS, recoveryHint, RETRY_LAYERS } from "./shell-hints";
+import type { ShellStatus } from "./shell-window";
+import type { ProcessState, ServiceId, ServiceStatus } from "../services/types";
+import { text, tr } from "../i18n/tr";
+
+/**
+ * 감독자의 상태를 **사람이 읽는 모양**으로 접는 판정. 실패 화면(status.html)과 상태 창
+ * (services.html)이 같은 이름표·같은 원인·같은 안내를 쓰도록 둘의 재료를 여기서 만든다.
+ *
+ * main.ts에 있던 statusLine·shellStatusOf를 옮겼다. 그 자리에 있는 동안 둘은 구조적으로
+ * 무검증이었고(electron을 값으로 import하는 파일은 vitest가 못 불러온다 — shell-window.ts가 그렇다),
+ * "postgres가 넘어지면 Docker 전용 화면"이라는 판정도 함께 거기 있었다(지금은 없다). main.ts에는
+ * 전역을 읽어 넘기는 잎만 남는다.
+ */
+
+export const SERVICE_LABELS: Record<ServiceId, string> = {
+  postgres: text("데이터베이스"),
+  api: "API",
+  embed: text("검색 임베딩"),
+  worker: text("작업 처리기"),
+};
+
+export const PROCESS_LABELS: Record<ProcessState, string> = {
+  stopped: text("대기 중"),
+  starting: text("준비 중"),
+  running: text("실행 중"),
+  failed: text("실패"),
+};
+
+export const HINT_PREFIX = text("해결: ");
+
+/**
+ * API가 미적용 마이그레이션 검사를 건너뛴 기동이면 api 줄에 붙는 경고. 게이트는 통과했지만
+ * **검사가 돌지 않았다**는 것과 **통과했다**는 것은 다른 사실이다
+ * (packaged 트리에 `.sql`이 빠지면 게이트가 조용히 꺼진다).
+ */
+export const MIGRATION_CHECK_SKIPPED_WARNING =
+  text("마이그레이션 검사가 돌지 않았습니다. 통과한 것이 아닙니다 — 적용되지 않은 마이그레이션이 있어도 앱이 알아채지 못합니다. 터미널에서 `pnpm be:migrate`를 실행하면 남은 마이그레이션이 적용됩니다.");
+
+export const NO_SERVICES_YET = text("아직 서비스를 띄우지 않았습니다. 메뉴의 서비스 > 다시 시도를 눌러 주세요.");
+
+/** 외부 디버그 모드의 postgres 줄에 붙는 표시. 실패가 아니라 상시 경고다. */
+export const EXTERNAL_DATABASE_NOTE = text("외부 DB(디버깅)");
+
+function indent(text: string, pad: string): string {
+  return text.split("\n").join(`\n${pad}`);
+}
+
+/**
+ * 화면에 오르는 원인 한 덩어리 — 원인 줄(들)과, 안내가 있으면 그 아래 `해결: …` 줄.
+ *
+ * 실패 화면으로 가는 두 길이 **이것 하나**를 쓴다: 감독자 상태에서 오는 원인(statusLine →
+ * shellStatusFrom)과 감독자를 세우기 전의 예외(failureDetail). 원인 문구에서 고치는 방법을 떼어
+ * HINTS로 옮겼으므로(causes.ts), 이 조립이 빠지면 화면에는 원인만 남는다 — "`pnpm be:migrate`"
+ *나 번들 재설치 안내(shell-hints.ts) 같은 해결 문구가 전부 그 줄에 있다.
+ * main.ts는 이 결과를 넘기기만 한다.
+ */
+export function causeWithFix(cause: string, hint: string | undefined): string {
+  return hint === undefined ? cause : `${cause}\n${tr(HINT_PREFIX)}${hint}`;
+}
+
+export function statusLine(s: ServiceStatus, externalDatabase = false): string {
+  const adopted =
+    s.process === "running" && !s.owned
+      ? s.id === "postgres" && externalDatabase
+        ? ` (${tr(EXTERNAL_DATABASE_NOTE)})`
+        : tr(" (앱이 띄우지 않음)")
+      : "";
+  const degraded = s.health === "degraded" ? tr(" — 동작이 제한됩니다") : "";
+  const winding = s.cleaningUp === true ? tr(" — 내리는 중") : "";
+  // 어느 상태에 원인을 보일지는 causeOf 하나가 정한다. 여기서 조건을 다시 적으면 정리 중 같은
+  // 새 상태가 생길 때마다 두 곳이 갈린다. stand-down은 `adopted` 꼬리가 이미
+  // 말하므로 그 줄만 따로 뺀다 — **그 빼기는 health가 ok일 때만이다.** 채택한 embed는 핸들이
+  // 없어도 rt.result가 있어 재프로브를 받고(supervisor.ts의 probeHealth), 거기서 degraded가 되면
+  // "앱이 띄우지 않음"이 아니라 모델·차원이 어긋났다는 원인이 사람이 읽어야 할 것이다.
+  // 이 줄이 넓으면 셸은 원인도 `해결:`도 없이 "동작이 제한돼요"만 적고, 같은 상태를 조건 없이
+  // causeOf에 넘기는 servicesView는 둘 다 적어 두 화면이 갈린다 (이 파일 머리의 계약).
+  const cause =
+    s.process === "running" && !s.owned && s.health !== "degraded" && s.cleaningUp !== true
+      ? undefined
+      : causeOf(s);
+  const why = cause === undefined ? "" : `\n    ${indent(causeWithFix(cause, recoveryHint(s)), "    ")}`;
+  return `${tr(SERVICE_LABELS[s.id])}: ${tr(PROCESS_LABELS[s.process])}${adopted}${degraded}${winding}${why}`;
+}
+
+export interface ShellInput {
+  statuses: readonly ServiceStatus[];
+  restartNotice: string | null;
+  logPathOf(id: ServiceId | "supervisor"): string;
+  externalDatabase?: boolean;
+  configWarning?: string | null;
+  restoreAvailable?: boolean;
+  /**
+   * packaged 앱인가. 그렇다면 **시작 중** 화면에서 서비스 줄을 뺀다 — 사용자에게 필요한 것은 "준비 중"
+   * 하나이고, 서비스 이름표는 개발자의 정보다. 실패 화면은 packaged에서도 원인 줄을 그대로 보인다
+   * (그때는 그 줄이 사용자가 할 일을 말한다). 서비스 상태 창은 이 값과 무관하다.
+   */
+  packaged?: boolean;
+}
+
+export const RESTORE_MENU_NOTE = text("앱 메뉴 → 업데이트 전으로 되돌리기…로 업데이트 전 데이터로 돌아갈 수 있습니다.");
+const RESTORE_RELEVANT = new Set(["migrationFailed", "migrationsStillPending"]);
+
+export function shellStatusFrom(input: ShellInput): ShellStatus {
+  // 화면이 "값을 고치면 다시 시도합니다"라고 적는 이상, 고쳐도 반영되지 않는 값은 화면이
+  // 말해야 한다.
+  const serviceLines = input.statuses.map((s) => statusLine(s, input.externalDatabase === true));
+  // 재시작 안내와 설정 경고는 packaged에서도 남긴다 — 서비스 진행 상황이 아니라 사람이 알아야 할 사실이다.
+  const notices = [
+    ...(input.restartNotice === null ? [] : [input.restartNotice]),
+    ...(input.configWarning === undefined || input.configWarning === null ? [] : [input.configWarning]),
+  ];
+  const lines = [...serviceLines, ...notices];
+  const failed = input.statuses.find((s) => s.process === "failed");
+  if (failed === undefined) {
+    const shown = input.packaged === true ? notices : lines;
+    return shown.length === 0 ? { state: "starting" } : { state: "starting", detail: shown.join("\n") };
+  }
+  // db-unreachable 화면("Docker Desktop이 실행 중인지 확인해 주세요")은 없다 — 앱이 Docker를 부르지 않는다.
+  const failedCause = failed.detail === undefined ? undefined : causeIn(failed.detail);
+  const note =
+    input.restoreAvailable === true && failedCause !== undefined && RESTORE_RELEVANT.has(failedCause)
+      ? [tr(RESTORE_MENU_NOTE)]
+      : [];
+  return { state: "failed", detail: [...lines, ...note].join("\n"), logPath: input.logPathOf(failed.id) };
+}
+
+/**
+ * 감독자를 세우기 **전의** 실패(저장소 폴더를 확인하지 못한 것 같은 던지는 실패)를 화면 문구로 만든다.
+ * 서비스 상태가 없으므로 recoveryHint가 아니라 원인 문구로 안내를 고른다.
+ */
+export function failureDetail(what: string, reason: string): string {
+  return causeWithFix(`${what}: ${reason}`, hintForDetail(reason));
+}
+
+export type Tone = "ok" | "warn" | "fail" | "idle";
+
+export interface ServiceRow {
+  id: ServiceId;
+  name: string;
+  state: string;
+  tone: Tone;
+  notes: string[];
+  /** 원인 원문. 서브프로세스 stderr가 들어온다 — 렌더러는 반드시 글자로만 넣는다. */
+  cause?: string;
+  hint?: string;
+  warning?: string;
+  restart: RestartButton;
+  log: string;
+  /** 실행 중인 내장 DB에 붙는 디버깅 접속 명령. 렌더러는 글자로만 넣는다. */
+  command?: string;
+}
+
+/**
+ * 화면의 "서비스 다시 시작" 버튼 하나. 서비스 줄과 모델 줄이 같은 모양을 쓴다 —
+ * 모델 다운로드가 멈췄을 때 사람이 눌러야 하는 것도 결국 그 모델을 받던 서비스다.
+ *
+ * `disabled`는 감독자의 `restartRefused`이거나 재시작이 진행 중일 때 참이다. 거부로 회색이면 `note`가
+ * **왜** 회색인지를 말하고, 진행 중이면 글자가 그것을 말한다. 이유를 말하지 않는 회색 버튼은
+ * "앱이 멈췄다"로 읽힌다 (`cleaningUp`을 화면에 올린 것과 같은 까닭).
+ */
+export interface RestartButton {
+  service: ServiceId;
+  label: string;
+  disabled: boolean;
+  note?: string;
+}
+
+/** 모델 준비 한 줄. `app_setting.model_readiness`의 항목 하나가 여기로 온다. */
+export interface ModelRow {
+  /** HF repo id. */
+  key: string;
+  state: string;
+  tone: Tone;
+  notes: string[];
+  cause?: string;
+  hint?: string;
+  restart?: RestartButton;
+}
+
+export interface ServicesView {
+  rows: ServiceRow[];
+  /** 모델 준비. 받은 적도 받는 중도 아니면 빈 목록이고, 화면은 그 절을 접는다. */
+  models: ModelRow[];
+  notices: string[];
+}
+
+export interface ServicesInput {
+  /** null = 감독자가 아직 없다. */
+  statuses: readonly ServiceStatus[] | null;
+  restartNotice: string | null;
+  logPathOf(id: ServiceId | "supervisor"): string;
+  migrationCheckSkipped?: boolean;
+  externalDatabase?: boolean;
+  configWarning?: string | null;
+  debugCommand?: string | null;
+  /**
+   * 내장 postgres가 자기 로그를 쌓는 폴더 (상태 창의 postgres 로그 참조는
+   * `logs/postgres/`를 가리켜야 한다). row.log 자체는 그대로 `logPathOf("postgres")`
+   * (기동 싱크 logs/postgres.log)로 남는다 — 이 값은 그 옆에 덧붙는 안내일 뿐이다.
+   * debugCommand와 같은 길로 들어온다: main.ts가 app.getPath("userData")에서 만들고,
+   * 외부 디버그 모드에서는 null이다.
+   */
+  postgresLogDir?: string | null;
+  /**
+   * `app_setting.model_readiness`를 푼 것. 감독자의 리더가 읽어 온 같은 값이고, 해석은
+   * `services/model-readiness.ts` 하나가 한다 — 화면이 두 번째 해석을 두면 "화면에는 받는 중인데
+   * 감독자는 실패로 적었다"가 생긴다. 없으면(외부 DB 모드·읽기 실패) 모델 절을 아예 그리지 않는다.
+   */
+  modelReadiness?: readonly ReadinessEntry[] | null;
+  now?: number;
+  restarting?: readonly ServiceId[];
+  /**
+   * 방금 이 창에서 누른 것의 결과 — "다시 시작 · 작업 처리기 — 끝났어요." 같은 한 줄.
+   * 버튼이 무슨 일을 했는지(또는 못 했는지) 말하지 않으면 사람은 눌렀는데 아무 일도 안 났다고 읽는다.
+   */
+  actionNotice?: string | null;
+}
+
+
+export const RESTART_LABEL = text("서비스 다시 시작");
+export const RESTART_BUSY_LABEL = text("다시 시작하는 중…");
+export const RESTART_NOT_OURS_NOTE = text("앱이 띄운 서비스가 아니라 앱이 내릴 수 없습니다.");
+/** 두 번째 종료 신호는 정리가 아니라 강제 종료다 (causes.ts의 restartStopFailed). */
+export const RESTART_CLEANING_NOTE = text("내려가는 중이라 지금은 다시 시작할 수 없습니다. 끝나면 앱이 다시 띄웁니다.");
+
+/**
+ * 한 서비스의 버튼. **판정처는 여기 하나다** — 진행 중인 재시작이 글자를 바꾸고 버튼을 잠그며, 그
+ * 밖에는 감독자의 `restartRefused`가 비활성을 정한다. 화면이 자기 조건을 따로 적으면 버튼이 켜져
+ * 있는데 눌러도 아무 일이 없는 상태가 생긴다 ("다시 시도" 하나로 뭉치지 않아 막으려는 바로 그것).
+ */
+export function restartButton(
+  s: ServiceStatus,
+  restarting: readonly ServiceId[] = [],
+): RestartButton {
+  if (restarting.includes(s.id)) {
+    return { service: s.id, label: tr(RESTART_BUSY_LABEL), disabled: true };
+  }
+  if (!restartRefused(s)) return { service: s.id, label: tr(RESTART_LABEL), disabled: false };
+  return {
+    service: s.id,
+    label: tr(RESTART_LABEL),
+    disabled: true,
+    note: tr(s.cleaningUp === true ? RESTART_CLEANING_NOTE : RESTART_NOT_OURS_NOTE),
+  };
+}
+
+function toneOf(s: ServiceStatus, cause: string | undefined): Tone {
+  if (s.process === "failed") return "fail";
+  if (s.process !== "running") return "idle";
+  // 프로세스는 아직 답하지만 앱은 그것이 끝나기를 기다리는 중이고,
+  // 그동안 "서비스 다시 시작"은 거부된다 — 평범한 "실행 중"으로 보이면 안 된다.
+  if (s.cleaningUp === true) return "warn";
+  if (s.health === "degraded") return "warn";
+  // 외부에 밀려 서지 않은 worker(stand-down)는 원인이 있다 — 앱의 업로드가 처리되지 않을 수
+  // 있다는 경고다. 원인 없는 채택(이미 떠 있던 컨테이너·embed)은 정상이다.
+  if (!s.owned && cause !== undefined) return "warn";
+  return "ok";
+}
+
+/**
+ * `model_readiness.entries[*].writer`가 가리키는 서비스. embed만 고정
+ * 문자열이고 worker 쪽(worker·`--once` 자식·`llm_entry`)은 전부 `WORKER_ID`다 — 그래서 "embed가
+ * 아니면 worker"가 맞다.
+ */
+function serviceOfWriter(writer: string): ServiceId {
+  return writer === EMBED_WRITER ? "embed" : "worker";
+}
+
+const UNITS = ["B", "KB", "MB", "GB", "TB"];
+/** 사람이 읽는 크기. 소수 한 자리면 충분하다 — 이 줄은 진행을 느끼라고 있는 것이지 감사 기록이 아니다. */
+export function humanBytes(n: number): string {
+  let value = n;
+  let unit = 0;
+  while (value >= 1024 && unit < UNITS.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${unit === 0 ? Math.round(value) : value.toFixed(1)}${UNITS[unit]}`;
+}
+
+/**
+ * 받는 중 한 줄의 진행. **`bytesTotal`이 0이면 "받는 중"만 말한다** — 모르는 총량을
+ * 0으로 두고 퍼센트를 계산하면 화면이 "0%"에 영영 붙어 있는다.
+ */
+export function downloadProgress(e: ReadinessEntry): string {
+  if (e.bytesTotal <= 0) return tr("받는 중");
+  const pct = Math.min(100, Math.floor((e.bytesDone / e.bytesTotal) * 100));
+  return `${pct}% · ${humanBytes(e.bytesDone)} / ${humanBytes(e.bytesTotal)}`;
+}
+
+/**
+ * 모델 준비 줄들. **세 층이 여기서 갈린다.**
+ *
+ * | 항목 | 화면 | 버튼 |
+ * | --- | --- | --- |
+ * | `ready` | "준비됨" | 없음 |
+ * | `downloading`, 진행 중 | "받는 중" + 진행 | 없음 |
+ * | `downloading`, 무진행 `STALL_MS` 초과 | "중단됨" + `modelDownloadStalled` | **2층** |
+ * | `failed`, `TRANSIENT` | "실패" + 사유 | 없음 — **1층**(다음 처리가 이어받는다) |
+ * | `failed`, 그 밖 | 일반 PERMANENT 문구 | **2층** |
+ *
+ * 층은 `errorKind`가 정한다. 401·403(`hf_token_invalid`·`hf_gate_not_accepted` — 앱은 토큰을 쓰지 않으므로
+ * 앱 밖 개발 경로에서만 생긴다)도 따로 가르지 않고 일반 PERMANENT 문구로 간다.
+ */
+export function modelRows(
+  entries: readonly ReadinessEntry[],
+  statuses: readonly ServiceStatus[],
+  now: number,
+  restarting: readonly ServiceId[] = [],
+): ModelRow[] {
+  const buttonFor = (writer: string): RestartButton | undefined => {
+    const id = serviceOfWriter(writer);
+    const s = statuses.find((x) => x.id === id);
+    // 감독자가 그 서비스를 모르면 누를 것이 없다 — 없는 런타임에 restartService를 걸 수 없다.
+    return s === undefined ? undefined : restartButton(s, restarting);
+  };
+
+  /**
+   * 2층의 안내와 버튼은 **함께 있거나 함께 없다.**
+   *
+   * 감독자가 아직(또는 더는) 없으면 `buttonFor`가 undefined다 — 거부된 기동 뒤 `supervisor`가
+   * null인데 마지막 `model_readiness` 스냅숏은 남아 있는 창이 그렇다. 그때도 "이 줄의
+   * 서비스 다시 시작을 눌러 주세요"라고 적으면 화면에 없는 버튼을 가리킨다. 그 경우의 길은
+   * 메뉴의 다시 시도 하나뿐이고, `NO_SERVICES_YET`이 이미 그 말을 한다.
+   */
+  const layerTwo = (writer: string): { hint: string; restart?: RestartButton } => {
+    const restart = buttonFor(writer);
+    return restart === undefined
+      ? { hint: tr(NO_SERVICES_YET) }
+      : { hint: tr(RETRY_LAYERS.service), restart };
+  };
+
+  return entries.map((e): ModelRow => {
+    const notes = [
+      // 조사를 붙이지 않는다 — "검색 임베딩이"와 "작업 처리기가"가 갈려 라벨마다 규칙이 달라진다.
+      tr("받는 서비스: {0}", tr(SERVICE_LABELS[serviceOfWriter(e.writer)])),
+      ...(e.attempt > 1 ? [tr("{0}번째 시도", e.attempt)] : []),
+    ];
+    if (e.state === "ready") {
+      return { key: e.key, state: tr("준비됨"), tone: "ok", notes: [] };
+    }
+    if (e.state === "downloading") {
+      if (!isStalled(e, now, STALL_MS)) {
+        return { key: e.key, state: tr("받는 중"), tone: "idle", notes: [downloadProgress(e), ...notes] };
+      }
+      return {
+        key: e.key,
+        state: tr("중단됨"),
+        tone: "warn",
+        notes: [downloadProgress(e), ...notes],
+        cause: CAUSES.modelDownloadStalled.text(e.key),
+        ...layerTwo(e.writer),
+      };
+    }
+
+    // failed. 층은 errorKind가 **먼저** 정한다.
+    const message = readinessErrorMessage(e.error);
+    if (e.errorKind === "TRANSIENT") {
+      return {
+        key: e.key,
+        state: tr("실패"),
+        tone: "warn",
+        notes,
+        cause: CAUSES.modelDownloadFailed.text(e.key, message),
+        // 1층. 버튼을 주지 않는다 — 서비스는 살아 있고 눌러 봐야 같은 자리다.
+        hint: tr(RETRY_LAYERS.download),
+      };
+    }
+    // 디스크 부족은 다시 시작만으로 풀리지 않는다 — 공간을 만들라는 안내로 바꾼다(버튼은 그대로).
+    const two = layerTwo(e.writer);
+    return {
+      key: e.key,
+      state: tr("실패"),
+      tone: "fail",
+      notes,
+      cause: CAUSES.modelDownloadFailed.text(e.key, message),
+      ...two,
+      ...(two.restart !== undefined && readinessErrorCode(e.error) === "DISK_FULL" ? { hint: tr(HINTS.diskFull as string) } : {}),
+    };
+  });
+}
+
+/** 상태 창 한 장의 재료. services.html의 `window.__localscribe_render`가 받는 모양이다. */
+export function servicesView(input: ServicesInput): ServicesView {
+  const notices = [
+    ...(input.statuses === null ? [tr(NO_SERVICES_YET)] : []),
+    // 방금 누른 것의 결과를 맨 위에 둔다 — 그것이 지금 사람이 찾고 있는 한 줄이다.
+    ...(input.actionNotice === undefined || input.actionNotice === null ? [] : [input.actionNotice]),
+    ...(input.restartNotice === null ? [] : [input.restartNotice]),
+    ...(input.configWarning === undefined || input.configWarning === null ? [] : [input.configWarning]),
+  ];
+  const external = input.externalDatabase === true;
+  const rows = (input.statuses ?? []).map((s): ServiceRow => {
+    const cause = causeOf(s);
+    const debugDb = s.id === "postgres" && external;
+    const notes = [
+      ...(s.process === "running" && !s.owned ? [debugDb ? tr(EXTERNAL_DATABASE_NOTE) : tr("앱이 띄우지 않음")] : []),
+      ...(s.restarts > 0 ? [tr("재시작 {0}회", s.restarts)] : []),
+      ...(s.id === "postgres" && !external && typeof input.postgresLogDir === "string"
+        ? [tr("서버 로그: {0}", input.postgresLogDir)]
+        : []),
+    ];
+    const row: ServiceRow = {
+      id: s.id,
+      name: tr(SERVICE_LABELS[s.id]),
+      state: `${tr(PROCESS_LABELS[s.process])}${s.health === "degraded" ? tr(" · 동작 제한") : ""}${
+        s.cleaningUp === true ? tr(" · 정리 중") : ""
+      }`,
+      tone: toneOf(s, cause),
+      notes,
+      restart: restartButton(s, input.restarting ?? []),
+      log: input.logPathOf(s.id),
+    };
+    const hint = recoveryHint(s);
+    if (cause !== undefined) row.cause = cause;
+    if (hint !== undefined) row.hint = hint;
+    // 죽었거나 다시 뜨는 중이면 그 기동의 판정은 아직 없다.
+    if (s.id === "api" && s.process === "running" && input.migrationCheckSkipped === true) {
+      row.warning = tr(MIGRATION_CHECK_SKIPPED_WARNING);
+      if (row.tone === "ok") row.tone = "warn";
+    }
+    if (debugDb && s.process === "running") {
+      // 제품 경로가 아니다. 사용자가 Docker DB를 쓰고 있다는 사실을 상태 창이 치우지 않는다.
+      row.warning = CAUSES.externalDatabase.text;
+      row.tone = "warn";
+    }
+    if (s.id === "postgres" && !external && s.process === "running" && typeof input.debugCommand === "string") {
+      row.command = input.debugCommand;
+    }
+    return row;
+  });
+  const statuses = input.statuses ?? [];
+  return {
+    rows,
+    models: modelRows(
+      input.modelReadiness ?? [],
+      statuses,
+      input.now ?? Date.now(),
+      input.restarting ?? [],
+    ),
+    notices,
+  };
+}
+
+/** 상태 창이 main에게 보내는 것 — **이것 하나뿐이다** (parseServicesAction이 그것을 강제한다). */
+export type ServicesAction = { kind: "restart"; service: ServiceId };
+
+/**
+ * 페이지가 보낸 값. **렌더러 데이터이므로 모양을 확인하고, 모르는 것은 null이다** — 상태 창에서 오는
+ * 값이 서비스 id가 되어 감독자에게 그대로 들어가면 안 된다.
+ */
+export function parseServicesAction(raw: unknown): ServicesAction | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as { kind?: unknown; service?: unknown };
+  if (r.kind === "restart") {
+    return typeof r.service === "string" &&
+      Object.prototype.hasOwnProperty.call(SERVICE_LABELS, r.service)
+      ? { kind: "restart", service: r.service as ServiceId }
+      : null;
+  }
+  return null;
+}
+
+/**
+ * 페이지에 다음 동작을 묻는 식. 다리가 없으면(스크립트가 안 돌았다) null이다. **렌더러 → main 채널이
+ * 아니다**: 반환값은 main이 건 호출의 결과다 (preload도 IPC도 없다).
+ */
+export const SERVICES_ASK_SCRIPT =
+  "window.__localscribe_services ? window.__localscribe_services.next() : null";
+
+/**
+ * main → 상태 창의 한 방향 호출문. 재로드가 아니라 함수 호출이라 갱신마다 창이
+ * 깜빡이지 않는다.
+ *
+ * 값은 JSON.stringify로만 싣는다. JSON은 ES2019부터 JS 식의 부분집합이라(U+2028/2029 포함)
+ * 원인 문구에 따옴표·괄호·`</script>`가 있어도 문자열 리터럴 밖으로 나가지 못한다 — 문자열을
+ * 이어 붙여 식을 만들면 stderr 한 줄이 main이 렌더러에서 실행하는 코드가 된다.
+ *
+ * `void`로 감싸는 이유: executeJavaScript는 식의 값을 main으로 직렬화해 돌려준다. 렌더 함수가
+ * 실수로 DOM 노드를 돌려주면 그 직렬화가 실패해 호출 전체가 거부된다.
+ */
+export function renderCall(view: ServicesView): string {
+  return `void window.__localscribe_render?.(${JSON.stringify(view)});`;
+}

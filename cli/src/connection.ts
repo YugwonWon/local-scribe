@@ -1,0 +1,136 @@
+import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+export interface ApiFile {
+  port: number;
+  app_pid: number;
+  instance: string;
+  version: string;
+}
+
+export type ConnectionResult =
+  | { kind: 'ok'; baseUrl: string }
+  | { kind: 'not_running' }
+  | { kind: 'starting' };
+
+export interface ConnectionDeps {
+  env: NodeJS.ProcessEnv;
+  userDataDir: string;
+  readFile(p: string): Promise<string | null>;
+  isLocalScribePid(pid: number): Promise<boolean>;
+  anyLocalScribeRunning(): Promise<boolean>;
+  fetchHealth(baseUrl: string): Promise<{ instance: string | null } | null>;
+}
+
+export function defaultUserDataDir(): string {
+  return join(homedir(), 'Library', 'Application Support', 'LocalScribe');
+}
+
+function parseApiFile(raw: string | null): ApiFile | null {
+  if (raw === null) return null;
+  try {
+    const v = JSON.parse(raw) as Partial<ApiFile> | null;
+    if (
+      v &&
+      Number.isInteger(v.port) &&
+      Number.isInteger(v.app_pid) &&
+      typeof v.instance === 'string'
+    ) {
+      return v as ApiFile;
+    }
+  } catch {}
+  return null;
+}
+
+export async function resolveConnection(deps: ConnectionDeps): Promise<ConnectionResult> {
+  const override = deps.env.LOCALSCRIBE_API_URL;
+  if (override) {
+    return (await deps.fetchHealth(override)) ? { kind: 'ok', baseUrl: override } : { kind: 'starting' };
+  }
+
+  const file = parseApiFile(await deps.readFile(join(deps.userDataDir, 'api.json')));
+  if (!file) {
+    // 파일은 없어도 앱이 막 떠서 아직 쓰기 전일 수 있다.
+    return (await deps.anyLocalScribeRunning()) ? { kind: 'starting' } : { kind: 'not_running' };
+  }
+  if (!(await deps.isLocalScribePid(file.app_pid))) return { kind: 'not_running' };
+
+  const baseUrl = `http://127.0.0.1:${file.port}/api`;
+  // 연결 거부·health 실패·nonce 불일치(다른 프로세스나 이전 인스턴스)는 모두 준비 중이다.
+  const health = await deps.fetchHealth(baseUrl);
+  if (!health || health.instance !== file.instance) return { kind: 'starting' };
+  return { kind: 'ok', baseUrl };
+}
+
+export type Exec = (cmd: string, args: string[]) => Promise<string | null>;
+
+const run: Exec = (cmd, args) =>
+  new Promise((resolve) => {
+    execFile(cmd, args, { timeout: 5000, maxBuffer: 1024 * 1024 }, (err, stdout) => resolve(err ? null : stdout));
+  });
+
+/**
+ * CLI·MCP 프로세스도 Contents/MacOS/LocalScribe다 — 런처가 번들의 LocalScribe 바이너리를 ELECTRON_RUN_AS_NODE로 다시 쓴다.
+ * 그래서 이름(`pgrep -x LocalScribe`, comm에 "LocalScribe")으로는 앱과 CLI가 구별되지 않고, MCP 서버 하나만 떠 있어도
+ * "앱이 뜨는 중"으로 읽힌다. argv에 localscribe.cjs가 있으면 CLI다.
+ */
+export const isCliProcess = (args: string): boolean => args.includes('localscribe.cjs');
+
+export const isAppProcess = (args: string): boolean =>
+  /\/LocalScribe\.app\/Contents\/MacOS\/LocalScribe(?: |$)/.test(args) && !isCliProcess(args);
+
+/**
+ * api.json의 app_pid가 앱인가. 여기서는 "살아 있고 CLI가 아니다"만 본다 — 신원은 뒤이은 health의 nonce가 증명한다.
+ * 실행 파일 경로까지 묶지 않는 건 desktop:dev 때문이다: dev의 앱은 node_modules의 Electron.app/Contents/MacOS/Electron이다.
+ * CLI 제외는 pid가 재사용돼 우리 CLI 프로세스가 됐을 때 그걸 앱으로 오인하지 않기 위해서다.
+ */
+export async function isLocalScribePid(pid: number, exec: Exec = run): Promise<boolean> {
+  const args = (await exec('ps', ['-o', 'args=', '-p', String(pid)]))?.trim();
+  return Boolean(args) && !isCliProcess(args!);
+}
+
+/**
+ * api.json이 아직 없을 때 앱이 막 뜨는 중인지 본다. 설치된 앱만 알아본다 — dev 앱은 CLI를 LOCALSCRIBE_API_URL로 붙이거나
+ * api.json이 생긴 뒤에 쓰면 되고, 그 사이는 not_running으로 읽혀도 된다.
+ */
+export async function anyLocalScribeRunning(exec: Exec = run): Promise<boolean> {
+  const out = await exec('ps', ['-axo', 'pid=,args=']);
+  if (out === null) return false;
+  return out.split('\n').some((line) => isAppProcess(line.trim().replace(/^\d+\s+/, '')));
+}
+
+export async function fetchHealth(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ instance: string | null } | null> {
+  try {
+    const res = await fetchImpl(`${baseUrl}/health`, { signal: AbortSignal.timeout(3000) });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { status?: string; instance?: string | null };
+    if (body.status !== 'ok') return null;
+    return { instance: body.instance ?? null };
+  } catch {
+    return null;
+  }
+}
+
+async function readFileOrNull(p: string): Promise<string | null> {
+  try {
+    return await readFile(p, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+export function defaultConnectionDeps(env: NodeJS.ProcessEnv = process.env): ConnectionDeps {
+  return {
+    env,
+    userDataDir: defaultUserDataDir(),
+    readFile: readFileOrNull,
+    isLocalScribePid,
+    anyLocalScribeRunning,
+    fetchHealth,
+  };
+}

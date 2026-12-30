@@ -1,0 +1,11 @@
+/**
+ * 창이 첫 페인트 전에 칠하는 바탕. fe의 --surface-app(= --gray-2)을 따라 로딩 중 창과 LocalScribe 화면이 이어진다.
+ *
+ * macOS 설정만 본다. 앱 안에서 고른 테마는 렌더러 localStorage에 있고, 그것을 main이 읽으려면
+ * 렌더러 → main 채널이 필요하다(만들지 않는다).
+ */
+export const WINDOW_BACKGROUND = { light: "#f5f5f2", dark: "#141412" } as const;
+
+export function windowBackground(dark: boolean): string {
+  return dark ? WINDOW_BACKGROUND.dark : WINDOW_BACKGROUND.light;
+}

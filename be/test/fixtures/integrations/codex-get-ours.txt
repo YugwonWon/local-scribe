@@ -1,0 +1,8 @@
+localscribe
+  enabled: true
+  transport: stdio
+  command: /Users/test/.local/bin/localscribe
+  args: mcp
+  cwd: -
+  env: -
+  remove: codex mcp remove localscribe

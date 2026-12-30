@@ -1,0 +1,261 @@
+import {
+  sttBackendFor,
+  type ModelRole,
+  type SttBackend,
+} from "@localscribe/contracts";
+import {
+  modelShortLabel,
+  withModelRole,
+} from "@/features/settings/lib/presets";
+import type { ModelRow, ModelsView } from "../api/types";
+import { formatBytes } from "@/shared/lib/format-bytes";
+import { tr } from "@/shared/i18n/tr";
+
+/**
+ * 모델 카드가 행을 읽는 규칙. 순수 함수만 둔다.
+ *
+ * 사용자에게 보이는 이름은 화면에 이미 나간 말만 쓴다 — "화자 식별"은 처리 단계 이름
+ * (`pages/meeting.tsx`), "검색 모델"은 검색 안내(`app-shell.tsx`). 서비스·라이브러리 이름은
+ * 쓰지 않는다.
+ */
+export const ROLE_TITLES: Record<ModelRole, string> = {
+  stt: tr("음성 모델"),
+  summary: tr("언어 모델"),
+  diarization: tr("화자 분리 모델"),
+  speaker_embedding: tr("화자 식별 모델"),
+  search_embedding: tr("검색 모델"),
+};
+
+const FIXED_SHORT: Record<string, string> = {
+  diarization: tr("화자 분리"),
+  speaker_embedding: tr("화자 식별"),
+  search_embedding: tr("검색"),
+};
+
+const isFixed = (r: ModelRow) => r.inUseFor.includes("fixed");
+
+/** 이 행에 대기·진행 중인 받기·삭제 job이 있는가. 행 버튼(`actions.ts`)도 이것으로 판정한다. */
+export const hasActiveJob = (r: ModelRow) =>
+  r.job !== null && (r.job.status === "queued" || r.job.status === "running");
+
+export function rowLabel(r: ModelRow, current: SttBackend | null): string {
+  if (isFixed(r)) return ROLE_TITLES[r.role];
+  const base = modelShortLabel(r.role, r.name);
+  if (r.role === "stt" && current !== null && r.backend !== current) {
+    return `${base} · ${r.backend === "mlx" ? tr("GPU용") : tr("CPU용")}`;
+  }
+  return base;
+}
+
+/** 역할별 제목이 없는 목록에서 쓴다 — "음성 모델 (Cohere Transcribe 2)". */
+export function rowLabelWithRole(
+  r: ModelRow,
+  current: SttBackend | null,
+): string {
+  const label = rowLabel(r, current);
+  return r.role === "stt" || r.role === "summary"
+    ? withModelRole(r.role, label)
+    : label;
+}
+
+/**
+ * 아직 이 Mac에 없는 모델인가(받는 중·대기도 아님) — 그 상태 문구("약 3.1 GB")를 흐리게 그려, 받아 둔 모델의
+ * 용량("1.6 GB")과 한눈에 가른다. 받은 모델은 단어 없이 용량만 보이므로 이 구분이 둘을 나누는 유일한 표시다.
+ */
+export function awaitingDownload(r: ModelRow): boolean {
+  return r.installed === "no" && r.downloading === null && !hasActiveJob(r);
+}
+
+/** 받아 둔 모델에는 "받음" 같은 상태어를 매 줄 되풀이하지 않는다 — 단어는 예외 상태에만 남긴다. */
+export function statusText(r: ModelRow): string {
+  if (r.downloading) {
+    const { bytesDone, bytesTotal } = r.downloading;
+    if (bytesTotal <= 0) return tr("다운로드 중");
+    const pct = Math.floor((bytesDone / bytesTotal) * 100);
+    return tr(
+      "다운로드 중 {0}% · {1} / {2}",
+      pct,
+      formatBytes(bytesDone),
+      formatBytes(bytesTotal),
+    );
+  }
+  // 바이트 진행률이 없는 구간(대기 중, 진행 보고가 없는 받기 경로)도 있다 — job 문구가 없으면
+  // "안 받음"/"확인 중"에 그대로 굳어 보인다.
+  if (r.job !== null && hasActiveJob(r)) {
+    if (r.job.type === "delete_model") return tr("삭제 중");
+    return r.job.status === "queued"
+      ? tr("다운로드 대기 중")
+      : tr("다운로드 중");
+  }
+  switch (r.installed) {
+    case "yes":
+      return formatBytes(r.sizeBytes ?? 0);
+    case "partial":
+      return tr("일부만 다운로드됨 · {0}", formatBytes(r.sizeBytes ?? 0));
+    case "no":
+      return r.approxBytes
+        ? tr("약 {0}", formatBytes(r.approxBytes))
+        : tr("다운로드 필요");
+    default:
+      return tr("확인 중");
+  }
+}
+
+export function isVisibleByDefault(r: ModelRow): boolean {
+  return (
+    r.inUseFor.length > 0 ||
+    r.installed === "yes" ||
+    r.installed === "partial" ||
+    r.downloading !== null ||
+    // 안 그러면 진행 중인 받기·삭제가 화면에서 사라진 것처럼 보인다.
+    hasActiveJob(r) ||
+    // 고정 역할(화자 분리·화자 식별·검색 임베딩)은 inUseFor 태그와 무관하게 늘 보인다 —
+    // 이 셋은 항상 필요한 모델이라 "확인 중"이어도 숨기지 않는다.
+    (r.role !== "stt" && r.role !== "summary")
+  );
+}
+
+export function currentSttBackend(models: ModelRow[]): SttBackend | null {
+  return (
+    models.find((m) => m.role === "stt" && m.inUseFor.includes("stt"))
+      ?.backend ?? null
+  );
+}
+
+export interface SummaryLine {
+  label: string;
+  value: string;
+  status: string;
+  /** 요약에 쓰는 모델을 할 일에 쓰는 모델보다 먼저 보인다. */
+  rank?: number;
+  /** 전사·요약·렌즈 줄이 대응하는 행 — 안 받았으면 카드가 여기 "미리 받기"를 붙인다. */
+  row?: ModelRow;
+}
+
+/** 요약 줄의 상태 — 안 받은 모델은 "처음 쓸 때 받아요"를 덧붙인다(옆에 "미리 받기"가 붙는다). */
+function inUseStatus(r: ModelRow): string {
+  // 이미 받기 job이 대기·진행 중이면 statusText의 job 문구("받기 대기 중"/"받는 중")를
+  // 그대로 보인다 — 안 그러면 이미 받고 있다는 사실을 감추고 아직 시작 안 한 것처럼 읽힌다.
+  if (awaitingDownload(r)) {
+    return r.approxBytes
+      ? tr("약 {0} · 처음 사용할 때 다운로드됩니다", formatBytes(r.approxBytes))
+      : tr("다운로드 필요 · 처음 사용할 때 다운로드됩니다");
+  }
+  return statusText(r);
+}
+
+/**
+ * 처리 방식 섹션이 넘기는 "고르는 중인" 전사·요약 모델. 주면 저장된 값(`inUseFor`) 대신 이것으로 줄을
+ * 만든다 — 프리셋을 누르는 순간, 저장하기 전에도 결과와 받음 상태가 보이게.
+ */
+export interface ModelPick {
+  whisper_model: string;
+  devices: { stt: "gpu" | "cpu" };
+  summary_model: string;
+}
+
+/**
+ * 목록에 없는 고른 모델의 자리 — 다른 백엔드 전사 행은 받아 둔 게 있을 때만 오므로, 없으면 안 받은 것이다.
+ * "미리 받기"가 논리 키만으로 동작하므로 이 행으로도 받을 수 있다.
+ */
+function missingRow(
+  view: ModelsView,
+  key: Pick<ModelRow, "role" | "name" | "backend">,
+): ModelRow {
+  return {
+    ...key,
+    repoId: null,
+    inUseFor: [],
+    installed: view.scannedAt === null ? "unknown" : "no",
+    sizeBytes: null,
+    approxBytes: null,
+    downloading: null,
+    deletable: false,
+    job: null,
+  };
+}
+
+export function summaryLines(
+  view: ModelsView,
+  pick?: ModelPick,
+): SummaryLine[] {
+  const lines: SummaryLine[] = [];
+  let stt: ModelRow | undefined;
+  if (pick) {
+    const backend = sttBackendFor(pick.devices.stt);
+    stt =
+      view.models.find(
+        (m) =>
+          m.role === "stt" &&
+          m.name === pick.whisper_model &&
+          m.backend === backend,
+      ) ?? missingRow(view, { role: "stt", name: pick.whisper_model, backend });
+  } else {
+    stt = view.models.find(
+      (m) => m.role === "stt" && m.inUseFor.includes("stt"),
+    );
+  }
+  if (stt) {
+    lines.push({
+      label: ROLE_TITLES.stt,
+      value: `${modelShortLabel("stt", stt.name)} · ${stt.backend === "mlx" ? "GPU" : "CPU"}`,
+      status: inUseStatus(stt),
+      row: stt,
+    });
+  }
+  // 요약은 고른 값(pick) 또는 저장된 값이다. 할 일도 요약과 같은 모델로 찾으므로 고르는 중에는 함께 바뀐다.
+  const usesSummary = (m: ModelRow) =>
+    pick ? m.name === pick.summary_model : m.inUseFor.includes("summary");
+  const summaryRows = view.models.filter((m) => m.role === "summary");
+  if (pick && !summaryRows.some(usesSummary)) {
+    summaryRows.push(
+      missingRow(view, {
+        role: "summary",
+        name: pick.summary_model,
+        backend: null,
+      }),
+    );
+  }
+  for (const r of summaryRows) {
+    const s = usesSummary(r);
+    const l = pick ? s : r.inUseFor.includes("lens");
+    if (!s && !l) continue;
+    lines.push({
+      label:
+        s && l
+          ? ROLE_TITLES.summary
+          : s
+            ? tr("요약용 언어 모델")
+            : tr("할 일·결정·약속용 언어 모델"),
+      rank: s ? 0 : 1,
+      value: modelShortLabel("summary", r.name),
+      status: inUseStatus(r),
+      row: r,
+    });
+  }
+  const head = lines.slice(0, stt ? 1 : 0);
+  const rest = lines
+    .slice(stt ? 1 : 0)
+    .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0));
+  const fixed = view.models.filter(isFixed);
+  if (fixed.length > 0) {
+    const missing = fixed.filter((r) => r.installed !== "yes");
+    rest.push({
+      label: tr("기본 모델"),
+      value: fixed
+        .map((r) => FIXED_SHORT[r.role] ?? ROLE_TITLES[r.role])
+        .join(" · "),
+      status:
+        missing.length === 0
+          ? formatBytes(fixed.reduce((s, r) => s + (r.sizeBytes ?? 0), 0))
+          : // 빠진 것만 풀어 쓴다 — 여기서는 "약 89 MB"만으로는 무엇이 빠졌는지 안 읽히므로 "안 받음"을 적는다.
+            missing
+              .map(
+                (r) =>
+                  `${ROLE_TITLES[r.role]} ${awaitingDownload(r) ? tr("다운로드 필요") : statusText(r)}`,
+              )
+              .join(" · "),
+    });
+  }
+  return [...head, ...rest];
+}

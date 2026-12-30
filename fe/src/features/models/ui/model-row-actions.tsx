@@ -1,0 +1,196 @@
+import { useState } from "react";
+import { isApiError } from "@/shared/api/client";
+import { Button } from "@/shared/ui/button";
+import { useCancelModelJob, useDownloadModel } from "../api/models";
+import type { ModelRow } from "../api/types";
+import {
+  conflictText,
+  exceedsFreeSpace,
+  jobErrorText,
+  rowAction,
+} from "../lib/actions";
+import { formatBytes } from "@/shared/lib/format-bytes";
+import { DeleteModelDialog } from "./delete-model-dialog";
+import { tr, trx } from "@/shared/i18n/tr";
+
+/** 서버 오류를 code로 고른 문구로 바꾼다 — 자유 문구를 짓지 않는다. */
+function toConflictMessage(e: unknown): string {
+  return isApiError(e)
+    ? (conflictText(e.code) ?? e.message)
+    : tr("요청하지 못했습니다.");
+}
+
+/** 이 행이 지금 어떤 상태에서의 결과였는지 — 오래된 오류가 다른 상태에서 되살아나지 않게. */
+function rowSig(row: ModelRow): string {
+  return `${row.installed}:${row.job?.id ?? ""}`;
+}
+
+/**
+ * 행 상태가 바뀐 뒤의 낡은 오류는 지우는 effect 없이 렌더 중 파생({@link rowSig} 비교)으로 감춘다.
+ * 그래도 "새 동작을 시작했다"는 신호는 즉시 와야 하므로(다음 결과가 오기 전에 이전 오류가 남아
+ * 있으면 안 된다) `clear()`를 각 동작 시작 시점에도 부른다.
+ */
+function useConflictFor(row: ModelRow) {
+  const sig = rowSig(row);
+  const [state, setState] = useState<{ msg: string; sig: string } | null>(null);
+  return {
+    conflict: state !== null && state.sig === sig ? state.msg : null,
+    report: (e: unknown) => setState({ msg: toConflictMessage(e), sig }),
+    clear: () => setState(null),
+  };
+}
+
+function useDownloadStart(
+  row: ModelRow,
+  conflict: { report: (e: unknown) => void; clear: () => void },
+) {
+  const download = useDownloadModel();
+  const key = { role: row.role, name: row.name, backend: row.backend };
+  const start = () => {
+    conflict.clear();
+    download.mutate(key, {
+      onSuccess: conflict.clear,
+      onError: conflict.report,
+    });
+  };
+  return { start, isPending: download.isPending };
+}
+
+export function DownloadNowButton({
+  row,
+  label,
+}: {
+  row: ModelRow;
+  label: string;
+}) {
+  const { conflict, report, clear } = useConflictFor(row);
+  const { start, isPending } = useDownloadStart(row, { report, clear });
+  return (
+    <span className="flex items-center gap-2">
+      {conflict && (
+        <span className="text-xs text-[color:var(--red-text)]">{conflict}</span>
+      )}
+      <Button
+        type="button"
+        size="sm"
+        variant="secondary"
+        aria-label={tr("{0} 미리 다운로드", label)}
+        disabled={isPending}
+        onClick={start}
+      >
+        {tr("미리 다운로드")}
+      </Button>
+    </span>
+  );
+}
+
+/**
+ * 모델 행의 동작.
+ *
+ * 받기·취소·삭제는 한 행에서 배타적(`rowAction`이 한 번에 하나만 고른다)이라 오류 한 줄을 셋이
+ * 공유한다({@link useConflictFor}) — 어느 동작을 시작하거나(삭제는 확인 다이얼로그를 여는 시점)
+ * 성공하면 즉시 지운다.
+ */
+export function ModelRowActions({
+  row,
+  freeBytes,
+  label,
+}: {
+  row: ModelRow;
+  freeBytes: number | null;
+  label: string;
+}) {
+  const { conflict, report, clear } = useConflictFor(row);
+  const { start: startDownload, isPending: downloadPending } = useDownloadStart(
+    row,
+    {
+      report,
+      clear,
+    },
+  );
+  const cancel = useCancelModelJob();
+  const [confirming, setConfirming] = useState(false);
+  const action = rowAction(row);
+  const err = jobErrorText(row);
+  const job = row.job;
+
+  const openConfirm = () => {
+    clear();
+    setConfirming(true);
+  };
+
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <div className="flex min-w-20 items-center justify-end gap-2">
+        {(action.kind === "download" || action.kind === "redownload") && (
+          <>
+            {exceedsFreeSpace(row, freeBytes) && freeBytes !== null && (
+              <span className="text-xs text-[color:var(--red-text)]">
+                {trx("남은 용량({0})보다 큽니다", formatBytes(freeBytes))}
+              </span>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              aria-label={tr("{0} 다운로드", label)}
+              disabled={downloadPending}
+              onClick={startDownload}
+            >
+              {action.kind === "download"
+                ? tr("다운로드")
+                : tr("다시 다운로드")}
+            </Button>
+          </>
+        )}
+        {action.kind === "cancel" && job !== null && (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-label={tr("{0} 다운로드 취소", label)}
+            disabled={cancel.isPending}
+            onClick={() => {
+              clear();
+              cancel.mutate(job.id, { onSuccess: clear, onError: report });
+            }}
+          >
+            {tr("취소")}
+          </Button>
+        )}
+        {action.kind === "delete" && (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-label={tr("{0} 삭제", label)}
+            onClick={openConfirm}
+          >
+            {tr("삭제")}
+          </Button>
+        )}
+        {action.kind === null && action.reason && (
+          <span className="text-xs text-[color:var(--text-faint)]">
+            {action.reason}
+          </span>
+        )}
+      </div>
+      {err && (
+        <p className="flex items-center gap-2 text-xs text-[color:var(--red-text)]">
+          {err.text}
+        </p>
+      )}
+      {conflict && (
+        <p className="text-xs text-[color:var(--red-text)]">{conflict}</p>
+      )}
+      <DeleteModelDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        row={row}
+        label={label}
+        onError={report}
+        onSuccess={clear}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,438 @@
+import { tr } from "../i18n/tr";
+/**
+ * 원인 문구를 한 자리에 모으는 이유는 "원인의 종류"를 **셀 수 있게** 하기 위해서다. 전에는 문구가 다섯
+ * 파일에 흩어진 문자열 리터럴이라 안내 매핑이 어느 원인을 빠뜨렸는지 아무도 알 수 없었고, 실제로
+ * 정규식 `/Docker Desktop/`이 "docker를 찾지 못했어요. Docker Desktop을
+ * 설치했는지…"까지 먼저 삼켜 그 원인에 틀린 안내("실행하세요")를 붙였다.
+ *
+ * 문구에는 **원인만** 적는다. 고치는 방법은 HINTS에 있다 — 둘을 한 문장에 넣으면 상태 창과
+ * 실패 화면이 같은 안내를 두 번 말한다. 검사는 두지 않는다: "고치는 법"인지를 기계적으로 판정할 수 없다.
+ *
+ * `match`는 두 화면 언어의 문구를 모두 알아본다.
+ *
+ * 키 순서가 곧 매칭 우선순위다. 구체적인 원인을 먼저, 감독자의 일반 문구를 나중에 둔다 —
+ * 일반 문구("준비 확인이 실패했어요 — <예외>")의 꼬리에 구체적인 원인이 실려 올 수 있고,
+ * 그때는 구체적인 쪽의 안내가 맞다.
+ *
+ * 여기 없는 것: 서브프로세스 stderr·compose 출력·예외 메시지를 그대로 옮기는 원인. 종류가
+ * 아니라 원문이라 짝지을 안내가 없고, recoveryHint는 그런 원인에 undefined를 돌려준다.
+ */
+
+export interface Cause {
+  match: RegExp;
+  text: string | ((...args: never[]) => string);
+  /**
+   * 사람이 **아무것도 하지 않아도** 풀리는 원인인가. degraded 서비스의 안내가 이것으로 갈린다
+   * (shell-hints.ts의 recoveryHint): true면 "자동으로 복구됩니다"(DEGRADED_HINT), false면 그 원인
+   * 자신의 안내다.
+   *
+   * degraded라고 저절로 풀리는 것이 아니다. 감독자의 재프로브가 readiness의 실패를 그대로
+   * degraded에 싣기도 한다 — ready였던 postgres가 재프로브에서 원인 모를 not-ready를 받으면
+   * `notAnswering`으로 degraded가 되고, 왜 그런지 모르므로 스스로 풀린다고 약속할 근거가 없다.
+   * 전에는 degraded면 원인을 보지 않고 "자동으로 복구됩니다"를 붙여 바로 그 판단을 지웠다
+   *.
+   *
+   * 모르면 false다 — 거짓 안심이 침묵보다 나쁘다.
+   */
+  selfRecovers: boolean;
+}
+
+export const CAUSES = {
+  // `uvMissing`·`workerEnvMissing` 원인은 두지 않는다. 앱은 uv를 부르지 않고
+  // (`process/python-launcher.ts`가 번들 python을 직접 띄운다) worker의 `.env`도 읽지 않는다
+  // (`config/config.ts`가 자식 env를 전부 합성한다) — 두 원인은 어떤 어댑터도 더 이상 내지 않는다.
+  // 남겨 두면 "고칠 수 없는 것을 고치라"는 안내가 화면에 남는다.
+
+  /** api — 기동 로그의 미적용 마이그레이션 경고 (게이트). */
+  pendingMigrations: {
+    match: /적용되지 않은 마이그레이션이|\d+ migrations? ha(?:sn't|ven't) been applied/,
+    text: (count: number, names: string) => tr("적용되지 않은 마이그레이션이 {0}개 있습니다 ({1}).", count, names),
+    selfRecovers: false,
+  },
+  /** worker — 외부 supervisor가 있어 앱이 자기 것을 띄우지 않았다 (stand-down). */
+  externalWorker: {
+    match: /외부 worker가 실행 중입니다|Another worker is running/,
+    text: (pids: readonly number[]) =>
+      tr("외부 worker가 실행 중입니다 (pid {0}). 앱은 자기 worker를 띄우지 않습니다. 그 worker의 STORAGE_ROOT가 앱과 다르면 앱으로 올린 파일이 처리되지 않습니다.", pids.join(", ")),
+    selfRecovers: false,
+  },
+  /** embed — 그 주소의 서비스가 다른 모델·차원을 서빙한다 (계약 프로브). */
+  embedMismatch: {
+    match: /을 서빙하고 있습니다 \(앱은 |Serving model [^\n]* \(the app needs /,
+    text: (model: string, dimension: number, wantModel: string, wantDimension: number) =>
+      tr("모델 {0}·차원 {1}을 서빙하고 있습니다 (앱은 {2}·{3}이 필요합니다)", model, dimension, wantModel, wantDimension),
+    selfRecovers: false,
+  },
+  /**
+   * dev 전용 — config.json의 REPO_ROOT도, 앱 폴더의 상위(`desktop/..`)도 저장소가 아니다.
+   * packaged는 저장소를 쓰지 않으므로 이 원인이 나지 않는다. dev의 API·마이그레이션 러너·worker의
+   * PYTHONPATH가 저장소를 요구하는 자리에서 path.join 전에 이것을 던진다.
+   */
+  repoRootMissing: {
+    match: /저장소 폴더를 확인하지 못했습니다|the LocalScribe repository folder wasn't found/,
+    get text() {
+      return tr("개발 실행인데 LocalScribe 저장소 폴더를 확인하지 못했습니다.");
+    },
+    selfRecovers: false,
+  },
+  /**
+   * 기동 게이트 — 이전 실행이 남긴 고아를 찾는 `ps` 스캔이 실패했다. 서비스를
+   * 하나도 띄우지 않는다: 그대로 진행하면 고아 worker와 새 worker가 같은 job을 집는다. app/reap-on-start.ts가
+   * manual 실패로 던진다 — 같은 ps가 3·8·20초 뒤에 달라질 근거가 없고, 메뉴의 "다시 시도"가 스캔을
+   * 다시 돈다. 실패한 까닭(ps의 오류)은 supervisor.log에 있다.
+   */
+  orphanScanFailed: {
+    match: /이전 실행이 남긴 프로세스를 확인하지 못해|left by an earlier run, so no services/,
+    get text() {
+      return tr("이전 실행이 남긴 프로세스를 확인하지 못해 서비스를 띄우지 않았습니다.");
+    },
+    selfRecovers: false,
+  },
+  /**
+   * 모델 다운로드가 실패했다. `app_setting.model_readiness`의 `failed` 항목에서
+   * 온다 — 원문은 worker의 `errors.download_error`가 만든 `"<code>: <message>"`다.
+   *
+   * 네트워크·타임아웃·5xx·오프라인 캐시 미스, 그리고 code를 알아볼 수 없는 경우가 여기 온다.
+   * 401·403(앱 밖 개발 경로에서만 생긴다)도 여기로 온다.
+   *
+   * 층은 이 원인이 정하지 않는다. `errorKind`가 TRANSIENT면 1층(기다린다), 그 밖이면 2층(다시
+   * 시작)이고, 그 판정은 화면(status-view.ts의 modelRows)에 있다 — 여기 문구는 **무엇이**
+   * 실패했는지만 말한다.
+   */
+  modelDownloadFailed: {
+    match: /모델을 다운로드하지 못했습니다|Couldn't download the model/,
+    text: (key: string, reason: string) => tr("모델을 다운로드하지 못했습니다 ({0}) — {1}", key, reason),
+    selfRecovers: false,
+  },
+  /**
+   * 받는 중이라고 적혀 있는데 진행이 멈췄다 (읽는 쪽이 `updated_at`이 멈춘
+   * `downloading`을 "중단됨"으로 보인다 — "진행이 멈췄어요" + 서비스 다시 시작).
+   *
+   * writer가 정리해 주기를 기대하지 않는다: 프로세스가 크래시하면 그 `downloading`은 영원히 남는다.
+   * 판정은 `services/model-readiness.ts`의 `STALL_MS` 하나를 쓴다 — 규칙의 사본을 두지 않는다. 검사는 두지 않는다:
+   * 새 사본은 모양이 정해지지 않아 잡을 수 없다(fe 사본은 tests/contracts/peers.test.ts가 맞춘다).
+   */
+  modelDownloadStalled: {
+    match: /진행이 멈췄습니다|The model download has stalled/,
+    text: (key: string) => tr("모델을 다운로드하는 중인데 진행이 멈췄습니다 ({0}).", key),
+    selfRecovers: false,
+  },
+  /**
+   * 디스크가 찼다 ("남은 용량과 필요한 용량"). 모델 한 벌이 수 GB라 받는 도중에 이것이
+   * 난다.
+   *
+   * **내는 곳이 둘이다**:
+   *   - worker의 `models/disk.py`가 다운로드 전에 재고 `DISK_FULL`(PERMANENT)로 던진다.
+   *     job 경로면 회의 카드에, embed 기동이면 상태 창에 뜬다. LLM은 상태 창이 아니다 — 모델을
+   *     요청 스레드에서 받으므로 `llm_server.py`의 `run_guarding_disk_full`이 그 job을 실패시키고
+   * 요약 카드에 뜬다. 렌즈 칸은 사유를 그리지 않는다.
+   *   - API의 `storage/disk-full.filter.ts`가 업로드 ENOSPC를 507 + `code: "DISK_FULL"`로 바꾼다.
+   *     문구는 싣지 않고, fe의 `diskFullMessage`(`fe/src/shared/api/client.ts`)가 같은 모양으로 짓는다.
+   *     업로드 시점에는 "필요한 용량"을 모르므로 화면은 남은 용량만 말한다.
+   *
+   * worker와 fe가 **같은 문구**에 닿는 것이 요점이다. worker 쪽 문자열은 아래 `match`가 알아본다 —
+   * 그 둘이 어긋나면 사유가 로그에만 남고 화면은 벙어리가 된다.
+   */
+  diskFull: {
+    match: /디스크 공간이 부족합니다|Not enough disk space/,
+    text: (free: string, needed: string) =>
+      tr("디스크 공간이 부족합니다 — 남은 용량 {0}, 필요한 용량 {1}.", free, needed),
+    selfRecovers: false,
+  },
+  /** postgres — 번들에 PG 실행 파일이 없다. */
+  pgBundleMissing: {
+    match: /내장 데이터베이스 실행 파일이 없습니다|built-in database programs are missing/,
+    text: (names: readonly string[]) => tr("내장 데이터베이스 실행 파일이 없습니다 ({0}).", names.join(", ")),
+    selfRecovers: false,
+  },
+  /** postgres — macOS sun_path 한도. */
+  pgSocketPathTooLong: {
+    match: /데이터베이스 소켓 경로가 너무 깁니다|database socket path is too long/,
+    text: (socketPath: string, bytes: number) =>
+      tr("데이터베이스 소켓 경로가 너무 깁니다 ({0}바이트, 최대 103바이트): {1}", bytes, socketPath),
+    selfRecovers: false,
+  },
+  /** postgres — 판정표 1·2의 거부. why는 어떤 행인지를 사람 말로 적는다. */
+  pgPairingRefused: {
+    match: /짝이 맞지 않아 데이터베이스를 열지 않았습니다|don't belong together, so the database/,
+    text: (why: string, pgdata: string, storage: string) =>
+      tr("데이터와 파일 저장소의 짝이 맞지 않아 데이터베이스를 열지 않았습니다 — {0} (데이터베이스: {1}, 파일 저장소: {2})", why, pgdata, storage),
+    selfRecovers: false,
+  },
+  /** postgres — PG_VERSION이 번들 메이저와 다르다. 메이저 업그레이드(`pg_upgrade`)는 지원하지 않는다. */
+  pgVersionMismatch: {
+    match: /데이터 폴더의 PostgreSQL 버전\(|The data folder uses PostgreSQL /,
+    text: (found: string, want: string) => tr("데이터 폴더의 PostgreSQL 버전({0})이 앱의 버전({1})과 다릅니다.", found, want),
+    selfRecovers: false,
+  },
+  /** postgres — pg_controldata가 클러스터를 읽지 못했다. */
+  pgControldataFailed: {
+    match: /데이터베이스 폴더를 읽지 못했습니다|Couldn't read the database folder/,
+    text: (detail: string) => tr("데이터베이스 폴더를 읽지 못했습니다 — {0}", detail),
+    selfRecovers: false,
+  },
+  /** postgres — 락 파일의 pid가 누구인지 증명하지 못했다 (ps 실패). 지우지 않는다. */
+  pgLockUnprovable: {
+    match: /데이터베이스 잠금 파일의 주인|which process owns the database lock file/,
+    text: (pid: number, file: string, why: string) =>
+      tr("데이터베이스 잠금 파일의 주인(pid {0})을 확인하지 못했습니다 ({1}) — {2}", pid, file, why),
+    selfRecovers: false,
+  },
+  /**
+   * postgres — 락 파일이 있는데 읽지 못했거나 내용이 깨졌다. 살아 있는 postmaster가 없다고 증명하지 못했으므로
+   * 거부한다. 지우지 않는다 — 기동 중인 postmaster가 아직 다 쓰지 않은 파일일 수 있다.
+   */
+  pgLockUnreadable: {
+    match: /데이터베이스 잠금 파일을 읽지 못했습니다|Couldn't read the database lock file/,
+    text: (file: string, why: string) => tr("데이터베이스 잠금 파일을 읽지 못했습니다 ({0}) — {1}", file, why),
+    selfRecovers: false,
+  },
+  /** postgres — 이전 실행의 고아 postmaster가 SIGINT·SIGQUIT에도 남았다. */
+  pgOrphanStuck: {
+    match: /이전 실행이 남긴 데이터베이스\(pid|The database left by an earlier run \(pid/,
+    text: (pid: number) => tr("이전 실행이 남긴 데이터베이스(pid {0})가 종료되지 않습니다.", pid),
+    selfRecovers: false,
+  },
+  pgInitdbFailed: {
+    match: /데이터베이스 클러스터를 만들지 못했습니다|Couldn't create a new database cluster/,
+    text: (block: string) => tr("새 데이터베이스 클러스터를 만들지 못했습니다.\n{0}", block),
+    selfRecovers: false,
+  },
+  pgCreatedbFailed: {
+    match: /데이터베이스\(localscribe\)를 만들지 못했습니다|Couldn't create the database \(localscribe\)/,
+    text: (block: string) => tr("데이터베이스(localscribe)를 만들지 못했습니다.\n{0}", block),
+    selfRecovers: false,
+  },
+  /** postgres — 판정표 2의 psql 조회 자체가 실패했다. */
+  pgQueryFailed: {
+    match: /데이터베이스 상태를 확인하지 못했습니다|Couldn't check the state of the database/,
+    text: (block: string) => tr("데이터베이스 상태를 확인하지 못했습니다.\n{0}", block),
+    selfRecovers: false,
+  },
+  /** postgres 종료 — fast·immediate 유예 뒤에도 postmaster가 남았다. */
+  pgStopLeaked: {
+    match: /데이터베이스\(pid [^)]*\)가 종료되지 않았습니다|The database \(pid [^)]*\) didn't stop/,
+    text: (pid: number | string) => tr("데이터베이스(pid {0})가 종료되지 않았습니다.", pid),
+    selfRecovers: false,
+  },
+  /** postgres degraded — postmaster.pid가 stopping이다. */
+  pgStopping: {
+    match: /데이터베이스가 종료되는 중입니다|The database is shutting down/,
+    get text() {
+      return tr("데이터베이스가 종료되는 중입니다.");
+    },
+    selfRecovers: false,
+  },
+  /** api 게이트 — 러너가 실패했거나 상태 줄을 내지 않았다. */
+  migrationStatusFailed: {
+    match: /마이그레이션 상태를 확인하지 못했습니다|Couldn't check the migration status/,
+    text: (block: string) => tr("마이그레이션 상태를 확인하지 못했습니다.\n{0}", block),
+    selfRecovers: false,
+  },
+  /** api 게이트 — 번들에 없는 이름이 적용돼 있다. 옛 앱이 새 스키마를 열지 않는다. */
+  migrationUnknown: {
+    match: /더 새 버전의 앱이 이 데이터를 업데이트했습니다|A newer version of the app has updated this data/,
+    text: (names: readonly string[]) => tr("더 새 버전의 앱이 이 데이터를 업데이트했습니다 ({0}).", names.join(", ")),
+    selfRecovers: false,
+  },
+  /** api 게이트 — 적용 전 백업 실패. 적용하지 않았다. */
+  backupFailed: {
+    match: /백업을 만들지 못해 마이그레이션을 적용하지 않았습니다|the backup couldn't be made first/,
+    text: (block: string) => tr("마이그레이션 전 백업을 만들지 못해 마이그레이션을 적용하지 않았습니다.\n{0}", block),
+    selfRecovers: false,
+  },
+  /** api 게이트 — 러너가 실패했다. 백업이 있으면 그 경로를 싣는다. */
+  migrationFailed: {
+    match: /^마이그레이션을 적용하지 못했습니다|^Couldn't apply the migrations/m,
+    text: (block: string, backup: string | null) =>
+      tr("마이그레이션을 적용하지 못했습니다.{0}\n{1}", backup === null ? "" : tr(" 적용 전 백업: {0}", backup), block),
+    selfRecovers: false,
+  },
+  /** api — 실행 게이트를 통과했는데 러너나 API가 미적용을 말한다. 두 트리가 어긋났다. */
+  migrationsStillPending: {
+    match: /마이그레이션을 실행했는데 \d+개가 여전히 적용되지 않았습니다|The migrations ran, but \d+ (?:is|are) still not applied/,
+    text: (count: number, names: string) => tr("마이그레이션을 실행했는데 {0}개가 여전히 적용되지 않았습니다 ({1}).", count, names),
+    selfRecovers: false,
+  },
+  /** 데이터 가드 — 앞 실행의 앱 소유 Python이 회수 뒤에도 살아 있다. 쓰는 중일 수 있어 스냅샷·교체를 하지 않는다. */
+  writersAlive: {
+    match: /이전 실행의 처리 프로세스가 아직 남아 있습니다|Processing from an earlier run is still going/,
+    text: (pids: readonly number[]) => tr("이전 실행의 처리 프로세스가 아직 남아 있습니다 (pid {0}).", pids.join(", ")),
+    selfRecovers: false,
+  },
+  /** 데이터 가드 — packaged인데 빌드 식별자가 없다. 번들 결함이다. */
+  buildInfoMissing: {
+    match: /앱의 빌드 정보를 읽지 못했습니다|Couldn't read the app's build information/,
+    text: (file: string) => tr("앱의 빌드 정보를 읽지 못했습니다 ({0}).", file),
+    selfRecovers: false,
+  },
+  /** 데이터 가드 — 판올림 스냅샷 실패. 기동하지 않는다. */
+  snapshotFailed: {
+    match: /업데이트 전 스냅샷을 만들지 못해 시작하지 않았습니다|the snapshot before the update couldn't be made/,
+    text: (reason: string, dir: string) => tr("업데이트 전 스냅샷을 만들지 못해 시작하지 않았습니다 ({0}).\n{1}", dir, reason),
+    selfRecovers: false,
+  },
+  /** 데이터 가드 — 되돌리기 저널을 읽을 수 없다. 아무것도 옮기지 않았다. */
+  restoreJournalUnreadable: {
+    match: /되돌리기 기록을 읽을 수 없습니다|Couldn't read the restore record/,
+    text: (file: string, why: string) => tr("되돌리기 기록을 읽을 수 없습니다 ({0}): {1}", file, why),
+    selfRecovers: false,
+  },
+  /** 데이터 가드 — 교체를 이어 갈 수 없다 (그 밖의 조합·rename 실패·신원 불일치). */
+  restoreIncomplete: {
+    match: /업데이트 전 데이터로 되돌리는 작업을 완료하지 못했습니다|Couldn't finish restoring the data/,
+    text: (detail: string) => tr("업데이트 전 데이터로 되돌리는 작업을 완료하지 못했습니다.\n{0}", detail),
+    selfRecovers: false,
+  },
+  /**
+   * 데이터 가드 — postgres preLaunch 훅(자동 재시작·상태 창 재시작)이 저널을 만났다. 앱이 떠 있는 동안에는 교체하지
+   * 않는다 — 저널은 다음 첫 기동의 가드가 잇는다. 아무것도 옮기지 않았다.
+   */
+  restorePending: {
+    match: /업데이트 전으로 되돌리는 작업이 기다리고 있습니다|A restore to before the update is waiting/,
+    text: () => tr("업데이트 전으로 되돌리는 작업이 기다리고 있습니다."),
+    selfRecovers: false,
+  },
+  /** 데이터 가드 — 되돌리기를 시작 전에 취소했다 (requested 실패). 실패가 아니라 알림이다. */
+  restoreAborted: {
+    match: /되돌리기를 취소했습니다|The restore was canceled/,
+    text: (reason: string) => tr("되돌리기를 취소했습니다. 현재 데이터는 변경되지 않았습니다.\n{0}", reason),
+    selfRecovers: false,
+  },
+  /**
+   * worker·embed — 번들 python(`ctx.bins.python`)이 그 자리에 없다. main.ts는 번들 경로를 만들 뿐
+   * 존재를 확인하지 않는다(process/runtime-paths.ts). 이 문구는 **앱이 쓰지 않는다.** Node의
+   * `spawn <경로> ENOENT`이고, launchPython이 싱크에 적는 `spawn failed: <e.message>`를 감독자가
+   * 죽은 자식의 블록으로 올린다.
+   *
+   * postgres 원인들(pgInitdbFailed·pgControldataFailed·pgCreatedbFailed·pgQueryFailed·
+   * migrationStatusFailed·backupFailed·migrationFailed)은 도구 실행 자체가 spawn ENOENT로 실패한 경우를 describeToolFailure의 "실행하지 못했어요 (spawn … ENOENT)"로
+   * 자기 block 안에 그대로 옮겨 담는데, 이 원인이 그 앞에 있으면 CAUSE_IDS.find가 여기서 먼저
+   * 걸려 "마이그레이션 러너를 실행하지 못했어요" 같은 postgres 실패가 엉뚱하게 worker·embed의 안내를 받는다
+   * postgres 원인의 정규식은 모두 자기 문구의 맨 앞 한국어로 시작해 매칭되므로,
+   * 순서만 뒤로 미뤄도 그쪽이 먼저 잡는다.
+   */
+  spawnNotFound: {
+    // 경로에 공백이 있을 수 있다(`/Volumes/My Apps/…`) — 줄 안의 무엇이든 받는다.
+    match: /spawn [^\n]+ ENOENT/,
+    text: (bin: string) => `spawn failed: spawn ${bin} ENOENT`,
+    selfRecovers: false,
+  },
+  /** postgres — DEBUG_EXTERNAL_DATABASE_URL로 붙었다. 실패가 아니라 상시 경고다. */
+  externalDatabase: {
+    match: /외부 DB\(디버깅\)|External database \(debugging\)/,
+    get text() {
+      return tr("외부 DB(디버깅) — DEBUG_EXTERNAL_DATABASE_URL로 연결했습니다. 앱은 이 데이터베이스를 띄우지도, 마이그레이션하지도 않습니다.");
+    },
+    selfRecovers: false,
+  },
+  /**
+   * api degraded — 부팅 뒤 DB가 끊겼다. API는 살아 있고 DB가 돌아오면 스스로 다시 붙는다 —
+   * 이 서비스에서 사람이 할 일은 없다. DB가 **왜** 안 돌아오는지(postgres가 재시작 중이거나 거부됐다)는
+   * postgres 줄이 자기 원인과 안내로 말한다.
+   */
+  apiDbUnreachable: {
+    match: /데이터베이스에 연결할 수 없습니다|Can't connect to the database/,
+    get text() {
+      return tr("데이터베이스에 연결할 수 없습니다.");
+    },
+    selfRecovers: true,
+  },
+  /** worker degraded — ready 뒤 reconnect 실패. `_reconnect()` 백오프가 DB 복귀를 스스로 잡는다. */
+  workerDbUnreachable: {
+    match: /데이터베이스에 연결할 수 없어 작업을 집지 못하고|Can't pick up work because the database/,
+    get text() {
+      return tr("데이터베이스에 연결할 수 없어 작업을 집지 못하고 있습니다.");
+    },
+    selfRecovers: true,
+  },
+  /** api — EADDRINUSE. 다음 기동이 다른 포트를 고른다. */
+  portInUse: {
+    match: /포트가 이미 쓰이고 있습니다|The port is already in use/,
+    get text() {
+      return tr("포트가 이미 쓰이고 있습니다.");
+    },
+    selfRecovers: false,
+  },
+  /** api — 후보 포트가 전부 막혔다. */
+  noFreePort: {
+    match: /번 시도했지만 쓸 수 있는 포트를 찾지 못했습니다|Couldn't find a free port after/,
+    text: (attempts: number) => tr("{0}번 시도했지만 쓸 수 있는 포트를 찾지 못했습니다.", attempts),
+    selfRecovers: false,
+  },
+  /** api·worker — readiness가 핸들 없는 결과를 받았다. 불변식 위반이라 사람이 할 일이 없다. */
+  noHandle: {
+    match: /핸들이 없습니다|There is no process handle/,
+    get text() {
+      return tr("핸들이 없습니다.");
+    },
+    selfRecovers: false,
+  },
+  /** 감독자 — 자식이 죽었다. 뒤에 stderr 블록이 붙는다. */
+  processExited: {
+    match: /프로세스가 종료되었습니다 \(코드 |The process ended \(code /,
+    text: (code: number | string) => tr("프로세스가 종료되었습니다 (코드 {0}).", code),
+    selfRecovers: false,
+  },
+  /** 감독자 — 준비 유예를 넘겼다. */
+  readyTimeout: {
+    match: /준비 시간을 넘겼습니다|It didn't become ready in time/,
+    get text() {
+      return tr("준비 시간을 넘겼습니다.");
+    },
+    selfRecovers: false,
+  },
+  /** 감독자 — 준비 판정 자체가 던졌다. */
+  readinessThrew: {
+    match: /준비 확인이 실패했습니다 — |The readiness check failed — /,
+    text: (reason: string) => tr("준비 확인이 실패했습니다 — {0}", reason),
+    selfRecovers: false,
+  },
+  /** 감독자 — ready 뒤 재프로브가 던졌다 (degraded). 왜인지 모르므로 스스로 풀린다고도 말하지 않는다. */
+  healthProbeThrew: {
+    match: /상태 확인이 실패했습니다 — |The health check failed — /,
+    text: (reason: string) => tr("상태 확인이 실패했습니다 — {0}", reason),
+    selfRecovers: false,
+  },
+  /**
+   * 감독자 — ready 뒤 재프로브가 not-ready를 돌려줬다 (degraded). 스스로 풀린다고 볼 근거가 없다:
+   * ready였던 postgres가 재프로브에서 원인 모를 not-ready를 받는 경우가 이 모양이고(예:
+   * postmaster.pid가 잠깐 "ready"도 "stopping"도 아닌 값을 보인다), 왜 그런지 모르므로
+   * 사람이 확인하기 전에는 그대로다.
+   */
+  notAnswering: {
+    match: /준비 상태로 답하지 않습니다|It isn't answering as ready/,
+    get text() {
+      return tr("준비 상태로 답하지 않습니다.");
+    },
+    selfRecovers: false,
+  },
+  /** 감독자 — detectExternal이 던졌다. */
+  externalCheckFailed: {
+    match: /외부 인스턴스 확인이 실패했습니다 — |Couldn't check for an external instance — /,
+    text: (reason: string) => tr("외부 인스턴스 확인이 실패했습니다 — {0}", reason),
+    selfRecovers: false,
+  },
+  /**
+   * 감독자 — "서비스 다시 시작"이 유예 안에 그 서비스를 내리지 못했다.
+   * 어댑터의 까닭이 있으면 이 문구 **뒤에** 함께 실린다.
+   *
+   * 그 서비스에는 이미 종료 신호가 갔고, 두 번째
+   * 신호는 worker에게 강제 종료다 — 처리 중이던 job이 requeue 없이 버려진다
+   * (`be/worker/localscribe_worker/__main__.py`의 누적 카운트). 그래서 감독자가 그 프로세스가
+   * 끝날 때까지 재시작을 막고(`ServiceStatus.cleaningUp`), 화면도 기다리라고만 말한다.
+   */
+  restartStopFailed: {
+    match: /를 내리는 중입니다|is still stopping, so it wasn't started again/,
+    text: (id: string) => tr("{0}를 내리는 중입니다. 아직 끝나지 않아 다시 띄우지 않았습니다.", id),
+    selfRecovers: false,
+  },
+} as const satisfies Record<string, Cause>;
+
+export type CauseId = keyof typeof CAUSES;
+
+export const CAUSE_IDS = Object.keys(CAUSES) as CauseId[];
+
+export function causeIn(detail: string): CauseId | undefined {
+  return CAUSE_IDS.find((id) => CAUSES[id].match.test(detail));
+}

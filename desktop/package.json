@@ -1,0 +1,27 @@
+{
+  "name": "localscribe-desktop",
+  "private": true,
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "description": "LocalScribe macOS app. Runs the local API as a child process and loads the screens it serves.",
+  "main": "dist/main.js",
+  "engines": {
+    "node": ">=22 <23"
+  },
+  "scripts": {
+    "compile": "tsc -p tsconfig.json",
+    "start:desktop": "bash scripts/build-postgres.sh && bash scripts/build-python.sh && bash scripts/build-ffmpeg.sh && bash scripts/build-models.sh && bash scripts/build-cli.sh && bash scripts/build-system-audio.sh && bash scripts/build-llm.sh && pnpm run compile && electron .",
+    "package:desktop": "node scripts/package.mjs",
+    "test": "vitest run --passWithNoTests",
+    "lint": "tsc -p tsconfig.lint.json"
+  },
+  "devDependencies": {
+    "@localscribe/contracts": "workspace:*",
+    "@electron/asar": "^4.0.1",
+    "@types/node": "^22.20.0",
+    "electron": "44.3.0",
+    "electron-builder": "26.15.3",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.11"
+  }
+}

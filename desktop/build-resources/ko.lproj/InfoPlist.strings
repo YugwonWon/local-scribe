@@ -1,0 +1,2 @@
+NSMicrophoneUsageDescription = "회의를 녹음하기 위해 마이크를 사용합니다. 녹음과 처리는 이 Mac 안에서만 이루어집니다.";
+NSAudioCaptureUsageDescription = "화상회의 상대방의 목소리를 함께 녹음하기 위해 이 Mac에서 재생되는 소리를 사용합니다. 녹음과 처리는 이 Mac 안에서만 이루어집니다.";

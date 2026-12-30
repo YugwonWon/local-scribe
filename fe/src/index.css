@@ -1,0 +1,430 @@
+/* 글꼴은 이 Mac에 있는 것만 쓴다. 외부 글꼴 서버(Google Fonts)를 부르지 않는다. */
+@import "tailwindcss" source("../");
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* ============================================================
+ * LocalScribe 색 · 모서리 · 글꼴 — "잉크와 형광펜"
+ * 흰 종이에 검은 잉크로 쓰고, 고른 것과 중요한 것에만 형광펜 노랑을 칠한다.
+ * 화면은 떠 있는 카드 대신 얇은 선으로 나누고, 그림자는 메뉴·대화상자처럼 실제로 뜨는 것에만 쓴다.
+ *
+ * 컴포넌트는 아래의 역할 이름(--surface-*, --text-*, --accent-*)만 쓴다. 색 값은 여기서만 바꾼다.
+ * ============================================================ */
+:root {
+  --gray-0: #ffffff;
+  --gray-1: #fbfbf9;
+  --gray-2: #f5f5f2;
+  --gray-3: #eeeee9;
+  --gray-4: #e4e4de;
+  --gray-5: #d2d2ca;
+  --gray-6: #bcbcb2;
+  --gray-7: #85857b;
+  --gray-8: #66665e;
+  --gray-9: #45453f;
+  --gray-10: #31312c;
+  --gray-11: #22221e;
+  --gray-12: #171714;
+
+  /* --- 강조색 ---
+   * 1/2/3은 형광펜(선택, 태그, 찾은 낱말), 6은 형광펜 테두리다. 9/10/11/12는 잉크로, 주 버튼의 면과
+   * 강조 글자에 쓴다. 노랑은 흰 바탕에서 글자나 가는 선으로 보이지 않으므로 면으로만 칠한다. */
+  --accent-1: #fffbe0;
+  --accent-2: #fff4b0;
+  --accent-3: #ffe95c;
+  --accent-6: #e2c400;
+  --accent-9: #1c1c19;
+  --accent-10: #3a3a34;
+  --accent-11: #1c1c19;
+  --accent-12: #000000;
+
+  --green-bg: #e7f6ed;
+  --green-9: #12a150;
+  --green-text: #0b6b35;
+  /* 형광펜 노랑과 헷갈리지 않도록 주의 색은 주황 쪽에 둔다. */
+  --amber-bg: #ffeedd;
+  --amber-9: #dd6b10;
+  --amber-text: #8f4405;
+  /* 즐겨찾기 별. 밝은 화면과 어두운 화면에서 같은 색을 쓴다. */
+  --star: #ffcc33;
+  --star-line: #e3a400;
+  --red-bg: #fdeeee;
+  --red-9: #d93636;
+  --red-text: #b42323;
+
+  /* --- 화자 색 8가지: -solid / -bg / -text ---
+   * -solid 위에는 흰 이니셜이 올라간다(Avatar). 색은 늘 이름이나 이니셜과 함께 나온다. */
+  --spk-1-solid: #415fd7;
+  --spk-1-bg: #e9edfb;
+  --spk-1-text: #2f47a8;
+  --spk-2-solid: #199137;
+  --spk-2-bg: #e3f3e6;
+  --spk-2-text: #12692a;
+  --spk-3-solid: #b4790f;
+  --spk-3-bg: #f8efdb;
+  --spk-3-text: #87590a;
+  --spk-4-solid: #cf4f7e;
+  --spk-4-bg: #fbe8ef;
+  --spk-4-text: #a13560;
+  --spk-5-solid: #7c53d4;
+  --spk-5-bg: #eee9fb;
+  --spk-5-text: #5f3aab;
+  --spk-6-solid: #648f32;
+  --spk-6-bg: #eef3e3;
+  --spk-6-text: #4b6b23;
+  --spk-7-solid: #1783a4;
+  --spk-7-bg: #e2f1f6;
+  --spk-7-text: #0f6280;
+  --spk-8-solid: #c9502f;
+  --spk-8-bg: #fbeae4;
+  --spk-8-text: #9c3c22;
+
+  /* --- 역할 이름 (컴포넌트는 위의 원래 값 대신 이 이름을 쓴다) --- */
+  --surface-app: var(--gray-0);
+  --surface-panel: var(--gray-1);
+  --surface-card: var(--gray-0);
+  --surface-sunken: var(--gray-2);
+  --surface-hover: var(--gray-3);
+  --surface-active: var(--accent-2);
+  --surface-overlay: rgba(23, 23, 20, 0.42);
+
+  --text-primary: var(--gray-12);
+  --text-secondary: var(--gray-9);
+  --text-muted: var(--gray-8);
+  --text-faint: var(--gray-7);
+  --text-on-accent: #ffffff;
+  --text-link: var(--accent-11);
+  /* 링크는 글자색이 본문과 같아 밑줄로 알린다(.link-mark). */
+  --link-line: var(--accent-3);
+
+  --border-subtle: var(--gray-3);
+  --border-default: var(--gray-4);
+  --border-strong: var(--gray-5);
+  --border-focus: var(--accent-9);
+
+  /* 로고. 앱 아이콘과 같은 색이라 테마를 따라 바뀌지 않는다. */
+  --brand-yellow: #ffe83d;
+  --brand-ink: #171714;
+
+  --accent-solid: var(--accent-9);
+  --accent-solid-hover: var(--accent-10);
+  --accent-text: var(--accent-11);
+  --accent-bg: var(--accent-2);
+  --accent-bg-hover: var(--accent-3);
+  --focus-ring: 0 0 0 2px var(--accent-9), 0 0 0 5px var(--accent-3);
+
+  /* --- 떠 있는 층 (툴팁 · 토스트) ---
+   * 밝은 화면에서는 어둡게 두어 눈에 띄게 하고, 어두운 화면에서는 카드보다 한 단계만 밝게 둔다. */
+  --surface-floating: var(--gray-12);
+  --border-floating: transparent;
+  --text-on-floating: var(--gray-1);
+  --text-on-floating-muted: var(--gray-7);
+  /* 토스트 바탕은 두 테마 모두 어둡다. */
+  --toast-success: #5fe3ad;
+  --toast-danger: #f58c8c;
+
+  --red-9-hover: #c02a2a;
+  --overlay-hover: rgba(23, 23, 20, 0.06);
+  --surface-scrim-soft: rgba(23, 23, 20, 0.26);
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+  --leading-tight: 1.2;
+  --leading-snug: 1.35;
+  --leading-normal: 1.5;
+  --leading-read: 1.62;
+  --tracking-tight: -0.018em;
+  --tracking-snug: -0.008em;
+  --tracking-normal: 0em;
+  --tracking-wide: 0.04em;
+  --tracking-mono: -0.01em;
+
+  /* --- 그림자 --- 면은 선으로 나누므로 sm까지는 비워 둔다. 값이 없음(none)이 아닌 이유는
+   * 다른 그림자와 쉼표로 함께 쓰이기 때문이다. */
+  --shadow-none: none;
+  --shadow-xs: 0 0 #0000;
+  --shadow-sm: 0 0 #0000;
+  --shadow-md:
+    0 8px 24px rgba(23, 23, 20, 0.12), 0 1px 3px rgba(23, 23, 20, 0.08);
+  --shadow-lg:
+    0 20px 48px rgba(23, 23, 20, 0.2), 0 2px 8px rgba(23, 23, 20, 0.08);
+  --shadow-inset: inset 0 1px 0 rgba(23, 23, 20, 0.04);
+
+  --dur-instant: 80ms;
+  --dur-fast: 120ms;
+  --dur-base: 160ms;
+  --dur-slow: 220ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --transition-colors:
+    color var(--dur-instant) var(--ease-standard),
+    background-color var(--dur-instant) var(--ease-standard),
+    border-color var(--dur-instant) var(--ease-standard);
+  --transition-transform: transform var(--dur-fast) var(--ease-out);
+
+  --rail-nav: 248px;
+  --rail-insight: 420px;
+  --topbar-h: 52px;
+
+  /* --- shadcn 컴포넌트가 쓰는 이름 ---
+   * shadcn의 `--accent`는 "hover 면"이라는 뜻이고, 위의 강조색(--accent-*)과 다르다. 주 버튼은 `--primary`다. */
+  --radius: 8px;
+  --background: var(--surface-app);
+  --foreground: var(--text-primary);
+  --card: var(--surface-card);
+  --card-foreground: var(--text-primary);
+  --popover: var(--surface-card);
+  --popover-foreground: var(--text-primary);
+  --primary: var(--accent-solid);
+  --primary-foreground: var(--text-on-accent);
+  --secondary: var(--gray-3);
+  --secondary-foreground: var(--text-primary);
+  --muted: var(--gray-3);
+  --muted-foreground: var(--text-secondary);
+  --accent: var(--surface-hover);
+  --accent-foreground: var(--text-primary);
+  --destructive: var(--red-9);
+  --border: var(--border-default);
+  --input: var(--border-default);
+  --ring: var(--accent-9);
+  --sidebar: var(--surface-panel);
+  --sidebar-foreground: var(--text-primary);
+  --sidebar-primary: var(--accent-solid);
+  --sidebar-primary-foreground: var(--text-on-accent);
+  --sidebar-accent: var(--surface-active);
+  --sidebar-accent-foreground: var(--accent-text);
+  --sidebar-border: var(--border-subtle);
+  --sidebar-ring: var(--accent-9);
+}
+
+/* ============================================================
+ * 어두운 테마 — <html>의 class="dark"로 켜진다(shared/lib/theme.ts, index.html의 인라인 스크립트).
+ * 이름과 역할은 그대로 두고 값만 바꾼다. 흰 바탕의 잉크 대신 형광펜 노랑이 주 버튼과 강조 글자를 맡는다.
+ * ============================================================ */
+.dark {
+  --gray-0: #1d1d1a;
+  --gray-1: #191917;
+  --gray-2: #141412;
+  --gray-3: #272724;
+  --gray-4: #32322e;
+  --gray-5: #42423c;
+  --gray-6: #585851;
+  --gray-7: #83837a;
+  --gray-8: #a4a49a;
+  --gray-9: #c9c9bf;
+  --gray-10: #dadad1;
+  --gray-11: #e7e7df;
+  --gray-12: #f2f2eb;
+
+  --accent-1: #26251a;
+  --accent-2: #3a3619;
+  --accent-3: #5a521b;
+  --accent-6: #9a8c22;
+  --accent-9: #f2e03c;
+  --accent-10: #fbee75;
+  --accent-11: #f5e76a;
+  --accent-12: #fff6b3;
+
+  --green-bg: #142b1f;
+  --green-9: #12a150;
+  --green-text: #6fd99b;
+  --amber-bg: #36220f;
+  --amber-9: #ea7b20;
+  --amber-text: #f7b27a;
+  --red-bg: #351a1f;
+  --red-text: #f79a9a;
+
+  --spk-1-bg: #1c2340;
+  --spk-1-text: #9fb1f5;
+  --spk-2-bg: #13291a;
+  --spk-2-text: #7fd497;
+  --spk-3-bg: #2b2210;
+  --spk-3-text: #e7b95e;
+  --spk-4-bg: #321a24;
+  --spk-4-text: #f09bbb;
+  --spk-5-bg: #251d3d;
+  --spk-5-text: #bea5f3;
+  --spk-6-bg: #1f2714;
+  --spk-6-text: #aed17c;
+  --spk-7-bg: #10262e;
+  --spk-7-text: #7cc9e2;
+  --spk-8-bg: #2f1c16;
+  --spk-8-text: #f2a38b;
+
+  --text-on-accent: #171714;
+  --surface-app: var(--gray-1);
+  --surface-panel: var(--gray-2);
+  --surface-card: var(--gray-1);
+  --link-line: var(--accent-6);
+  --surface-overlay: rgba(0, 0, 0, 0.6);
+
+  --surface-floating: #32322e;
+  --border-floating: #42423c;
+  --text-on-floating: #f2f2eb;
+  --text-on-floating-muted: #a4a49a;
+  --overlay-hover: rgba(255, 255, 255, 0.08);
+  --surface-scrim-soft: rgba(0, 0, 0, 0.5);
+
+  /* 어두운 바탕에서는 옅은 그림자가 보이지 않아 더 진하게 하고 밝은 테두리 선을 더한다. */
+  --shadow-md:
+    0 8px 24px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-lg:
+    0 20px 48px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-inset: inset 0 1px 0 rgba(0, 0, 0, 0.3);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --color-brand: var(--accent-9);
+  --color-brand-foreground: var(--text-on-accent);
+
+  --color-success: var(--green-9);
+  --color-success-bg: var(--green-bg);
+  --color-success-text: var(--green-text);
+  --color-warning: var(--amber-9);
+  --color-warning-bg: var(--amber-bg);
+  --color-warning-text: var(--amber-text);
+  --color-danger: var(--red-9);
+  --color-danger-bg: var(--red-bg);
+  --color-danger-text: var(--red-text);
+
+  --color-spk-1: var(--spk-1-solid);
+  --color-spk-1-bg: var(--spk-1-bg);
+  --color-spk-1-text: var(--spk-1-text);
+  --color-spk-2: var(--spk-2-solid);
+  --color-spk-2-bg: var(--spk-2-bg);
+  --color-spk-2-text: var(--spk-2-text);
+  --color-spk-3: var(--spk-3-solid);
+  --color-spk-3-bg: var(--spk-3-bg);
+  --color-spk-3-text: var(--spk-3-text);
+  --color-spk-4: var(--spk-4-solid);
+  --color-spk-4-bg: var(--spk-4-bg);
+  --color-spk-4-text: var(--spk-4-text);
+  --color-spk-5: var(--spk-5-solid);
+  --color-spk-5-bg: var(--spk-5-bg);
+  --color-spk-5-text: var(--spk-5-text);
+  --color-spk-6: var(--spk-6-solid);
+  --color-spk-6-bg: var(--spk-6-bg);
+  --color-spk-6-text: var(--spk-6-text);
+  --color-spk-7: var(--spk-7-solid);
+  --color-spk-7-bg: var(--spk-7-bg);
+  --color-spk-7-text: var(--spk-7-text);
+  --color-spk-8: var(--spk-8-solid);
+  --color-spk-8-bg: var(--spk-8-bg);
+  --color-spk-8-text: var(--spk-8-text);
+}
+
+/* 모서리·글꼴·글자 크기. Tailwind가 rounded-*, text-*, font-* 클래스로 만든다. */
+@theme {
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-full: 9999px;
+
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", system-ui,
+    sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Menlo", monospace;
+
+  /* 14px 기준. 발화를 한 화면에 많이 담아야 해서 본문을 키우지 않는다. */
+  --text-2xs: 0.6875rem;
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-read: 0.9375rem;
+  --text-read--line-height: 1.62;
+  --text-h3: 0.9375rem;
+  --text-h2: 1.125rem;
+  --text-h1: 1.375rem;
+  --text-display: 1.625rem;
+  --text-display--line-height: 1.2;
+  --text-display--letter-spacing: -0.018em;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* 본문과 같은 색의 링크에 긋는 형광펜 밑줄. */
+@utility link-mark {
+  text-decoration-line: underline;
+  text-decoration-color: var(--link-line);
+  text-decoration-thickness: 3px;
+  text-underline-offset: 3px;
+  text-decoration-skip-ink: none;
+  &:hover {
+    text-decoration-color: currentColor;
+    text-decoration-thickness: 1px;
+  }
+}
+
+/* 일하는 중인 로고(BrandMark moving). 소리가 글줄로 바뀌는 선을 처음부터 다시 그린다. */
+@keyframes brand-write {
+  0% {
+    stroke-dashoffset: 100;
+  }
+  60%,
+  85% {
+    stroke-dashoffset: 0;
+  }
+  100% {
+    stroke-dashoffset: -100;
+  }
+}
+.brand-mark-moving path {
+  stroke-dasharray: 100;
+  animation: brand-write 1.9s ease-in-out infinite;
+}
+
+/* 움직임 줄이기를 켠 사용자에게는 전환과 애니메이션을 멈춘다. 진행 상태는 aria-busy로도 전해진다. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

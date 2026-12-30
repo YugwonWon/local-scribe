@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- 앱 아이콘 원본. fe/public/favicon.svg의 128 격자를 macOS 아이콘 규격(1024 안의 824, 사방 100 여백)으로 옮긴
+       것이다. 고친 뒤 desktop/scripts/build-icon.sh를 돌리면 icon.icns와 파비콘이 함께 바뀐다. -->
+  <g transform="translate(100 100) scale(6.4375)">
+    <rect width="128" height="128" rx="28" fill="#FFE83D" />
+    <g fill="none" stroke="#171714" stroke-width="11" stroke-linecap="round" stroke-linejoin="round">
+      <path pathLength="100" d="M22 53C27 53 27 29 34 29S42 79 50 79S58 39 64.5 39S71 53 79 53H106" />
+      <path pathLength="100" d="M22 99H80" />
+    </g>
+  </g>
+</svg>

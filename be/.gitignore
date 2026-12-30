@@ -1,0 +1,13 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.venv/
+.env
+/storage/
+/models/
+# 데이터베이스 백업에는 회의 내용이 그대로 들어 있다
+/backups/
+*.wav
+*.m4a
+*.mp3

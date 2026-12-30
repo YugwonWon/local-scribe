@@ -1,0 +1,54 @@
+# LocalScribe. be/·fe/·desktop/에는 각자의 .gitignore가 있다.
+
+# 의존성과 빌드 결과
+node_modules/
+.pnpm-store/
+dist/
+dist-ssr/
+*.tsbuildinfo
+
+# 비밀 값 (예시 파일만 남긴다)
+.env
+.env.*
+!.env.example
+
+# 이 저장소 전용 Node·uv와 서명 열쇠 (docs/DEVELOPMENT.md)
+/.tools/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 실행 중에 생기는 데이터
+/be/storage/
+/be/models/
+/be/backups/
+
+# 저장소 맨 위에 둔 녹음과 그림
+/*.png
+/*.jpg
+/*.jpeg
+/*.gif
+/*.webp
+/*.mp3
+/*.m4a
+/*.wav
+/*.flac
+/*.mp4
+/*.webm
+
+# 로그, OS, 편집기
+*.log
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# 개인 도구 설정
+.claude/settings.local.json
+.playwright-mcp/

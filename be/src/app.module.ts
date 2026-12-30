@@ -1,0 +1,55 @@
+import { Module } from '@nestjs/common';
+import { APP_FILTER, APP_INTERCEPTOR } from '@nestjs/core';
+import { ScheduleModule } from '@nestjs/schedule';
+import { DatabaseModule } from './database/database.module';
+import { StorageModule } from './storage/storage.module';
+import { JobsModule } from './jobs/jobs.module';
+import { MeetingsModule } from './meetings/meetings.module';
+import { SpeakersModule } from './speakers/speakers.module';
+import { SearchModule } from './search/search.module';
+import { SettingsModule } from './settings/settings.module';
+import { SystemModule } from './system/system.module';
+import { ModelsModule } from './models/models.module';
+import { LensesModule } from './lenses/lenses.module';
+import { SummaryModule } from './summary/summary.module';
+import { SavedUtterancesModule } from './saved-utterances/saved-utterances.module';
+import { NotesModule } from './notes/notes.module';
+import { LiveModule } from './live/live.module';
+import { TagsModule } from './tags/tags.module';
+import { FoldersModule } from './folders/folders.module';
+import { SharesModule } from './shares/shares.module';
+import { IntegrationsModule } from './integrations/integrations.module';
+import { HealthController } from './health/health.controller';
+import { HttpLoggingInterceptor } from './common/http-logging.interceptor';
+import { DiskFullFilter } from './storage/disk-full.filter';
+
+@Module({
+  imports: [
+    ScheduleModule.forRoot(),
+    DatabaseModule,
+    StorageModule,
+    JobsModule,
+    MeetingsModule,
+    SpeakersModule,
+    SearchModule,
+    SettingsModule,
+    SystemModule,
+    ModelsModule,
+    LensesModule,
+    SummaryModule,
+    SavedUtterancesModule,
+    NotesModule,
+    LiveModule,
+    TagsModule,
+    FoldersModule,
+    SharesModule,
+    IntegrationsModule,
+  ],
+  controllers: [HealthController],
+  providers: [
+    { provide: APP_INTERCEPTOR, useClass: HttpLoggingInterceptor },
+    // 업로드 중 ENOSPC를 507로 바꾼다. 이 앱의 유일한 전역 필터다.
+    { provide: APP_FILTER, useClass: DiskFullFilter },
+  ],
+})
+export class AppModule {}

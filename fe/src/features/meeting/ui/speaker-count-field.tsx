@@ -1,0 +1,113 @@
+import * as React from "react";
+
+import { Input } from "@/shared/ui/input";
+
+import type { SpeakerBounds } from "../api/types";
+import { mergeBounds } from "../lib/participants";
+import { isSpeakerBoundsValid, SPEAKER_BOUND_MAX } from "../lib/speaker-bounds";
+import { tr } from "@/shared/i18n/tr";
+
+/**
+ * SpeakerCountField — 회의 참석자 수 힌트(최소~최대). 업로드/재처리 dialog 공용.
+ * 서버는 이 범위를 pyannote의 min/max_speakers로 넘겨 클러스터 수 추정을 제한한다 —
+ * 한 사람이 여러 화자로 쪼개지거나(과분할) 둘이 하나로 합쳐지는(과소분할) 걸 막는
+ * 가장 싼 수단이다. 처리 설정 오버라이드와 무관하고 preset을 custom으로 바꾸지 않는다.
+ */
+
+type SpeakerCountFieldProps = {
+  value: SpeakerBounds | undefined;
+  onChange: (value: SpeakerBounds | undefined) => void;
+  /** 고른 참석자로 정해진 범위. 비워 둔 칸에 이 값이 쓰이므로 자리표시로 보인다. */
+  auto?: SpeakerBounds;
+};
+
+function parseBound(raw: string): number | undefined {
+  if (raw.trim() === "") return undefined;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= SPEAKER_BOUND_MAX
+    ? n
+    : undefined;
+}
+
+export function SpeakerCountField({
+  value,
+  onChange,
+  auto,
+}: SpeakerCountFieldProps) {
+  const labelId = React.useId();
+  const hintId = React.useId();
+  const errorId = React.useId();
+  const invalid = !isSpeakerBoundsValid(mergeBounds(auto, value));
+
+  const update = (key: "min" | "max", raw: string) => {
+    const next = { ...(value ?? {}), [key]: parseBound(raw) };
+    if (next.min === undefined) delete next.min;
+    if (next.max === undefined) delete next.max;
+    onChange(
+      next.min === undefined && next.max === undefined ? undefined : next,
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span
+        id={labelId}
+        className="text-sm font-medium text-[color:var(--text-secondary)]"
+      >
+        {tr("참석자 수 (선택)")}
+      </span>
+      <p id={hintId} className="text-sm text-[color:var(--text-muted)]">
+        {tr(
+          "참석 인원을 입력하면 화자 분리가 더 정확해집니다. 인원이 정확하면 최소와 최대에 같은 값을 입력하고, 한두 마디만 한 사람은 제외합니다.",
+        )}
+      </p>
+      <div
+        role="group"
+        aria-labelledby={labelId}
+        aria-describedby={invalid ? `${hintId} ${errorId}` : hintId}
+        className="flex items-center gap-2"
+      >
+        <Input
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={SPEAKER_BOUND_MAX}
+          step={1}
+          placeholder={tr("최소")}
+          aria-label={tr("최소 화자 수")}
+          aria-invalid={invalid || undefined}
+          aria-describedby={invalid ? errorId : hintId}
+          value={value?.min ?? ""}
+          onChange={(e) => update("min", e.target.value)}
+          containerClassName="w-[96px] shrink-0"
+        />
+        <span className="text-sm text-[color:var(--text-muted)]" aria-hidden>
+          ~
+        </span>
+        <Input
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={SPEAKER_BOUND_MAX}
+          step={1}
+          placeholder={auto?.max ? tr("{0} (자동)", auto.max) : tr("최대")}
+          aria-label={tr("최대 화자 수")}
+          aria-invalid={invalid || undefined}
+          aria-describedby={invalid ? errorId : hintId}
+          value={value?.max ?? ""}
+          onChange={(e) => update("max", e.target.value)}
+          containerClassName="w-[96px] shrink-0"
+        />
+      </div>
+      {invalid ? (
+        <p
+          id={errorId}
+          role="alert"
+          className="text-sm text-[color:var(--red-text)]"
+        >
+          {tr("최솟값은 최댓값보다 클 수 없습니다.")}
+        </p>
+      ) : null}
+    </div>
+  );
+}

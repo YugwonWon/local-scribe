@@ -1,0 +1,1622 @@
+import { app, BrowserWindow, dialog, nativeTheme, powerMonitor, protocol, screen, session, shell, utilityProcess } from "electron";
+import { execFile } from "child_process";
+import * as fs from "fs";
+import * as net from "net";
+import * as path from "path";
+import { promisify } from "util";
+import { launchEnv, loadConfig, pycachePrefix, supportsLowMemorySummary, type DatabaseMode } from "./config/config";
+import { createConfigReloader } from "./config/config-reload";
+import { PROBE_TIMEOUT_MS } from "./process/readiness";
+import { launchVite } from "./dev/vite-process";
+import {
+  createDetectBrowserWindow,
+  createPillBrowserWindow,
+  createServicesWindow,
+  showStatus,
+  type ShellStatus,
+} from "./windows/shell-window";
+import { windowBackground } from "./windows/window-background";
+import { attachRenderer, createMainWindowController } from "./windows/main-window-controller";
+import { ServiceFailure } from "./services/failure";
+import { CAUSES } from "./diagnostics/causes";
+import {
+  failureDetail,
+  servicesView,
+  shellStatusFrom,
+} from "./windows/status-view";
+import { createStatusActions } from "./windows/status-actions";
+import { createRendererTarget } from "./windows/renderer-target";
+import { createStatusWindow, mayAutoOpen } from "./windows/status-window";
+import { createDetectWindow } from "./windows/detect-window";
+import { createPillWindow } from "./windows/pill-window";
+import { applyNavigationBoundary, applyPermissionBoundary } from "./windows/permissions";
+import { mayRenderShell } from "./windows/shell-latch";
+import {
+  askToQuit,
+  installedCopy,
+  isQuitRequest,
+  moveToApplications,
+  offerInstall,
+  runningCopy,
+} from "./app/install-offer";
+import { createQuitCoordinator } from "./app/quit-coordinator";
+import { createServiceLifecycle, STOP_GRACE_MS } from "./app/service-lifecycle";
+import { decideMenuRetry, gateUp, openWindowFlow } from "./app/window-flow";
+import {
+  createFlowLatch,
+  graceExpiryPrompt,
+  HANDSHAKE_TIMEOUT_MS,
+  NOTE_FLUSH_TIMEOUT_MS,
+  runCloseFlow,
+  runEach,
+  type Analysing,
+  type QuitNotice,
+} from "./app/quit-flow";
+import { stopWorkerProcess } from "./services/worker-shutdown";
+import {
+  flushNotesIn as flushNotesInRenderer,
+  isRecordingIn as isRecordingInRenderer,
+  stopRecordingIn as stopRecordingInRenderer,
+  type RendererTarget,
+} from "./windows/recording-bridge";
+import { decideRendererGone, rendererGoneChoice, rendererGoneDialogOptions } from "./windows/renderer-recovery";
+import { isRendererAlive, runUntilGone, type LiveRenderer, type RunOptions } from "./windows/renderer-call";
+import { describeChildGone, describeFailLoad, installMainErrorLogging } from "./diagnostics/main-errors";
+import { createDetectionControl, createRendererCalls, createWatchLoop, setTimer } from "./app/detection-host";
+import { makeDetectionStateStore } from "./app/detection-state";
+import { createMeetingDetection, DETECTION_TARGETS } from "./app/meeting-detection";
+import { t } from "./i18n/dictionary";
+import { installMenu } from "./windows/menu";
+import { createMenuWiring } from "./windows/menu-wiring";
+import { makeUiLanguageStore } from "./config/ui-language-store";
+import { pickSpeechLanguage, pickUiLanguage } from "./i18n/locale";
+import { createLanguageBridge } from "./windows/language-bridge";
+import { withUiLanguage } from "./windows/renderer-url";
+import {
+  confirmRestoreDialog,
+  holdDialog,
+  parsePauseStep,
+  restoreMenuEnabled,
+} from "./app/restore-flow";
+import { releaseHold, runDataGuard, type GuardOutcome } from "./app/data-guard";
+import { makeClone } from "./process/clone";
+import { strayDotenvWarning } from "./process/python-launcher";
+import { restorableSnapshots } from "./services/postgres/snapshot";
+import { chooseRestoreId, readJournal, writeJournalAtomic } from "./services/postgres/restore-journal";
+import { buildIdOf, parseBuildInfo, readGeneration } from "./services/postgres/generation";
+import { checkForUpdate } from "./update/release-check";
+import { makeUpdateStateStore } from "./update/update-state";
+import { currentDialogOptions, failedDialogOptions, newerChoice, newerDialogOptions } from "./update/dialogs";
+import { createUpdateFlow } from "./update/update-flow";
+import { createUpdateScheduler } from "./update/scheduler";
+import { createUpdateWiring } from "./update/update-wiring";
+import { createModalTracker } from "./update/modal-tracker";
+import { createSupervisor } from "./services/supervisor";
+import { verifyOwnListener as checkOwnListener } from "./process/own-listener";
+import { descendantPids, listenerPids, psArgs } from "./process/process-tree";
+import { knownTrees, newRunId, reapOwnOnceChildren, type KnownTree } from "./process/orphans";
+import { reapBeforeStart, systemReapDeps } from "./app/reap-on-start";
+import { quitReapDeps, stopThenReap } from "./app/reap-on-quit";
+import { buildSpecs } from "./services/specs";
+import { hasOnceChild, listExternalWorkers as scanExternalWorkers } from "./services/worker-discovery";
+import { probeEmbedContract } from "./services/embed-probe";
+import { searchDirs } from "./process/executables";
+import { createMigrationCheckWatch } from "./services/api";
+import { createApiFileSync, type ApiLaunchInfo } from "./services/api-file";
+import { resolveRepoRoot } from "./config/repo-root";
+import { diarizationModelDir, ffmpegBinaries, pythonBinaries } from "./process/runtime-paths";
+import { rotateIfNeeded } from "./diagnostics/logs";
+import { freePort } from "./process/ports";
+import { mayAutoRetry } from "./app/retry-policy";
+import { devMigrationRunner, packagedMigrationRunner } from "./services/postgres/migration-runner";
+import { runMigrationGate } from "./services/postgres/migration-gate";
+import { DB_NAME, DB_SUPERUSER, PG_MAJOR, pgBinaries, pgLayout, pgToolEnv, type PgBinaries, type PgLayout } from "./services/postgres/layout";
+import { MODEL_READINESS_KEY } from "./services/model-readiness";
+import { processExists, psInfo, spawnPostmaster, stopOrphanPostmaster } from "./services/postgres/handle";
+import { embeddedPostgresSpec, externalPostgresSpec, PG_FAST_GRACE_MS, PG_IMMEDIATE_GRACE_MS, PG_TOOL_DEADLINES } from "./services/postgres/service";
+import { describeToolFailure, runTool, toolOk, type ForkFn } from "./process/tool-runner";
+import { micWatchHelperPath, startMicWatch } from "./process/mic-watch";
+import { startSystemAudio, systemAudioHelperPath } from "./process/system-audio";
+import {
+  createSystemAudioProtocol,
+  maySystemAudioCaller,
+  stopOnRendererReset,
+  SYSTEM_AUDIO_PRIVILEGES,
+  SYSTEM_AUDIO_SCHEME,
+} from "./windows/system-audio-protocol";
+import { VITE_ORIGIN } from "./dev/vite-origin";
+import { APP_ORIGIN, APP_SCHEME } from "./windows/origin";
+import { createAppProtocol, type ApiTarget } from "./windows/app-protocol";
+import { printPdf } from "./windows/pdf-window";
+import { createReadinessWatch } from "./app/readiness-watch";
+import { createStatusFeed } from "./app/status-feed";
+import type {
+  LaunchContext,
+  LaunchResult,
+  ServiceId,
+  StopOutcome,
+  StopPlan,
+} from "./services/types";
+import { dateLocale, setLanguageSource, tr } from "./i18n/tr";
+
+const execFileAsync = promisify(execFile);
+
+/** packaged API·마이그레이션 러너의 fork. utilityProcess는 app.whenReady() 뒤에만 부를 수 있고, 이 함수도 그 뒤에만 불린다. */
+const forkUtility: ForkFn = (modulePath, args, options) => utilityProcess.fork(modulePath, args, options);
+
+/**
+ * userData는 productName이 아니라 package.json의 name에서 나오므로, dev와 packaged가
+ * 같은 경로를 쓰게 이름을 고정한다. 고정하지 않으면 dev는
+ * ~/Library/Application Support/localscribe-desktop/를, packaged는 .../LocalScribe/를 써서
+ * config.json·storage/·logs/가 갈라진다. requestSingleInstanceLock의 잠금도 이 경로를 쓴다.
+ */
+app.setName("LocalScribe");
+
+/**
+ * 이 **실행**의 식별자. 번들 python 자식의 argv `--run-id=`에 실려, 앱이 ps만으로
+ * "이번 실행의 것"과 "이전 실행이 남긴 고아"를 가른다. 실행마다 새 값이고 실행 안에서는 고정이다 —
+ * 재시도가 감독자를 다시 만들어도 같은 앱 프로세스의 자식은 같은 표식을 단다. config.json과 무관하다.
+ * 모양은 판독기가 읽는 모양과 한 자리에서 정한다 (process/orphans.ts의 newRunId). userData의 표식이 들어가므로
+ * 이름을 정한 뒤에 만든다.
+ */
+const RUN_ID = newRunId(app.getPath("userData"));
+
+/**
+ * worker만의 유예. stage boundary는 31분 오디오의 STT 한가운데면 분 단위가 될 수 있고,
+ * 그 경계에 닿아야 `requeue_for_shutdown`이 돌아 `attempts`가 되돌아간다.
+ * 5초를 주면 사실상 매번 유예를 넘겨 사람에게 강제 종료를 묻게 되고, 그 질문에 "예"는
+ * 정확히 유예를 두어 막으려는 결과를 만든다.
+ */
+const WORKER_GRACE_MS = 90_000;
+/**
+ * 렌더러에 "녹음 중인가"를 묻는 왕복의 상한. 사람이 아니라 렌더러를 기다리는 시간이라
+ * 짧다 — 훅은 동기 불리언 하나를 돌려준다. 값보다 **상한이 있다는 사실**이 요구사항이다.
+ */
+const RENDERER_ASK_TIMEOUT_MS = 3_000;
+/**
+ * "종료 중" 화면을 기다리는 상한. 잎은 `win.loadFile(shell/status.html)`이고 그 프라미스는
+ * **렌더러가 커밋해야** 끝난다 — 봉쇄된 렌더러 하나가 ⌘Q를 영영 못 끝나게 만드는 자리였다.
+ * 침묵을 줄이려고 거는 화면이지 종료의 전제가 아니므로, 안 뜨면 로그만 남기고 지나간다.
+ */
+const QUIT_SCREEN_TIMEOUT_MS = 5_000;
+
+const mainWindow = createMainWindowController<BrowserWindow>({
+  create: createWindow,
+  onClosed: (w, cb) => w.on("closed", cb),
+  showStatus,
+});
+const modals = createModalTracker();
+const updates = createUpdateWiring({
+  createFlow: () => {
+    const updateState = makeUpdateStateStore(app.getPath("userData"), appendSupervisorLog);
+    const updateParent = (): BrowserWindow | null => {
+      for (const w of [mainWindow.updateTarget(), mainWindow.current()]) if (w !== null && !w.isDestroyed()) return w;
+      return null;
+    };
+    const showUpdateBox = (options: Electron.MessageBoxOptions) => {
+      const parent = updateParent();
+      return parent === null ? dialog.showMessageBox(options) : dialog.showMessageBox(parent, options);
+    };
+    return createUpdateFlow(
+      {
+        check: () => checkForUpdate(app.getVersion(), { fetch: (url, init) => fetch(url, init), now: Date.now }),
+        now: Date.now,
+        isAttached: () => isRendererAlive(attachedRenderer()) && mainWindow.updateTarget() === mainWindow.attached(),
+        isRecording: () => {
+          const target = mainWindow.updateTarget();
+          return target === null ? Promise.resolve(false) : isRecordingIn(target);
+        },
+        isShuttingDown: () => quitCoordinator.isQuitting() || flows.running() !== null,
+        isOtherModalOpen: () => modals.isOpen(),
+        loadSkipped: () => updateState.loadSkipped(),
+        saveSkipped: (v) => updateState.saveSkipped(v),
+        showNewer: async ({ current, latest }) =>
+          newerChoice((await showUpdateBox(newerDialogOptions(current, latest))).response),
+        showInfo: async (info) => {
+          await showUpdateBox(info.kind === "current" ? currentDialogOptions(info.current) : failedDialogOptions(info.detail));
+        },
+        openExternal: (url) => shell.openExternal(url),
+        log: appendSupervisorLog,
+      },
+      app.getVersion(),
+    );
+  },
+  createScheduler: (run) =>
+    createUpdateScheduler({
+      packaged: app.isPackaged,
+      override: process.env.LOCALSCRIBE_UPDATE_CHECK_INTERVAL_MS,
+      run,
+      log: appendSupervisorLog,
+    }),
+  log: appendSupervisorLog,
+});
+/**
+ * ⌘Q의 흐름과 ⌘W의 흐름이 **공유하는** 래치 한 벌. 둘은 같은 창·같은 녹음을 상대하므로 도는
+ * 흐름은 언제나 0개 아니면 1개다 — 판정과 수명은 quit-flow.ts의 createFlowLatch에 있다.
+ * 핸들러나 openWindow 안에서 만들면 각자 따로 된 `running`을 들어 두 흐름이 다시 서로를 모르게 된다.
+ */
+const flows = createFlowLatch();
+/**
+ * 종료 진행·되돌리기 예약 상태와 before-quit 본문 (app/quit-coordinator). 순서는 runQuitFlow가 정한다.
+ * 뒤에 정의되는 const(detectionControl·systemAudio·detectWindow·pillWindow·readiness)는 화살표 안에서만 읽는다.
+ */
+const quitCoordinator = createQuitCoordinator({
+  flows,
+  suspendDetection: () => detectionControl.suspend("quit"),
+  resumeDetection: () => detectionControl.resume("quit"),
+  inFlight: async () => {
+    const w = mainWindow.current();
+    return {
+      recording: w !== null && (await isRecordingIn(w)),
+      analysing: await isAnalysing(),
+    };
+  },
+  confirm: confirmQuit,
+  captureDescendants: () => lifecycle.captureDescendants(),
+  // 하나가 던져도 나머지를 돈다 (runEach).
+  cleanup: () =>
+    runEach(
+      [
+        ["cancelRetry", () => lifecycle.cancelRetry()],
+        // 모델 준비 리더도 여기서 끈다 — 이 타이머는 리더가 있고 상태 창이 열려 있는 동안 번들 psql을 주기마다
+        // 새로 띄운다(감독자의 준비 유예 폴링도 같은 리더를 부르지만 stopping 뒤에는 읽지 않는다). 끄지 않으면 stopAll의 fast-shutdown과 겹친 psql이
+        // 종료 뒤까지 남는다.
+        ["readiness", () => readiness.dispose()],
+        // before-quit에서 끄지 않는다 — 종료를 취소하면 앱은 계속 살고, 타이머가 죽어 있으면 자동 확인이 다시 돌지 않는다.
+        ["updates", () => updates.dispose()],
+        ["systemAudio", () => systemAudio.stopAll()],
+        ["detectionControl", () => detectionControl.dispose()],
+        ["detectWindow", () => detectWindow.dispose()],
+        ["pillWindow", () => pillWindow.dispose()],
+      ],
+      appendSupervisorLog,
+    ),
+  // activeWindow를 쓰지 않는다 — quitting이 이미 참이라 그것은 항상 null을 돌려준다
+  // (spawn-guard). 여기서 보고 싶은 것은 "지금 창이 있는가"뿐이다.
+  showQuitting: () => {
+    const w = mainWindow.current();
+    return w === null || w.isDestroyed() ? Promise.resolve() : showShell(w, { state: "quitting" });
+  },
+  stopRecording: () => {
+    const w = mainWindow.current();
+    return w === null ? Promise.resolve({ stopped: false, reason: "창이 이미 없습니다." }) : stopRecordingIn(w);
+  },
+  handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS,
+  flushNotes: () => {
+    const w = mainWindow.current();
+    return w === null ? Promise.resolve() : flushNotesIn(w);
+  },
+  noteFlushTimeoutMs: NOTE_FLUSH_TIMEOUT_MS,
+  screenTimeoutMs: QUIT_SCREEN_TIMEOUT_MS,
+  stopServices: () => lifecycle.stopServices(),
+  log: appendSupervisorLog,
+  warn: showQuitNotice,
+  writeRestoreJournal: (sid) => {
+    const layout = pgLayout(app.getPath("userData"));
+    writeJournalAtomic(layout.restoreJournal, {
+      id: chooseRestoreId(layout, new Date()),
+      snapshot: sid,
+      step: "requested",
+      requestedAt: new Date().toISOString(),
+      completedAt: null,
+    });
+  },
+  showRestoreError: (e) => {
+    const opts = { type: "error" as const, message: tr("되돌리기를 예약하지 못했습니다"), detail: reasonOf(e), buttons: [tr("확인")], defaultId: 0, cancelId: 0 };
+    void modals.track(dialog.showMessageBox(opts));
+  },
+  relaunch: () => app.relaunch(),
+  appQuit: () => app.quit(),
+});
+
+type Supervisor = ReturnType<typeof createSupervisor>;
+type LaunchPrep = {
+  userData: string;
+  dirs: string[];
+  python: ReturnType<typeof pythonBinaries>;
+  ffmpeg: ReturnType<typeof ffmpegBinaries>;
+};
+type LaunchParts = {
+  postgres: ReturnType<typeof externalPostgresSpec> | ReturnType<typeof embeddedPostgresSpec>;
+  migrationGate: ((signal: AbortSignal) => ReturnType<typeof runMigrationGate>) | undefined;
+  wantEmbed: { model: string; dimension: number };
+};
+
+/**
+ * 기동 세대·감독자·재시도·정지 (app/service-lifecycle). 순서와 상태 전이는 그 모듈에 있고,
+ * 여기 남는 것은 잎이다 — 아래 함수 본문은 옛 createSupervisorFor·guardOnce·stopServicesNow의 해당 줄 그대로다.
+ * 뒤에 정의되는 const(statusWindow·reloadConfig·migrationWatch 등)는 화살표 안에서만 읽는다.
+ */
+const lifecycle = createServiceLifecycle<BrowserWindow, Supervisor, LaunchPrep, LaunchParts>({
+  currentWindow: () => mainWindow.current(),
+  isDestroyed: (w) => w.isDestroyed(),
+  isQuitting: () => quitCoordinator.isQuitting(),
+  showShell: (w, status) => showShell(w, status),
+  shellStatus: () => shellStatusOf(),
+  logPath: (id) => logPathOf(id),
+  log: (line) => appendSupervisorLog(line),
+  packaged: app.isPackaged,
+  reattach: (mine) => reattachWindow(mine),
+  announceRestart: (mine, notice) => announceRestartNotice(mine, notice),
+  reloadConfig: () => reloadConfig(),
+  refreshStatusWindow: () => statusWindow.refresh(),
+  readConfig: () => {
+    const userData = app.getPath("userData");
+    const cfg = loadConfig(userData);
+    if (cfg.warning !== undefined) appendSupervisorLog(cfg.warning);
+    for (const note of cfg.notes) appendSupervisorLog(note);
+    return cfg;
+  },
+  resolveRepo: (cfg) => resolveRepoRoot({ packaged: app.isPackaged, configured: cfg.repoRoot, appPath: app.getAppPath() }),
+  prepareLaunch: (cfg) => {
+    const userData = app.getPath("userData");
+    const dirs = searchDirs(app.getPath("home"), cfg.extraPath);
+    const python = pythonBinaries(bundleDir("python"));
+    const ffmpeg = ffmpegBinaries(bundleDir("ffmpeg"));
+    prepareUserDataForPython(userData);
+    return { userData, dirs, python, ffmpeg };
+  },
+  freePort: () => freePort(),
+  launchContext: (cfg, resolved, port, { userData, dirs, python, ffmpeg }) => {
+    const { env, baseline, defaults } = launchEnv(
+      cfg,
+      port,
+      pickUiLanguage(app.getPreferredSystemLanguages()),
+      supportsLowMemorySummary(process.getSystemVersion()),
+      pickSpeechLanguage(app.getPreferredSystemLanguages()),
+    );
+
+    const ctx: Omit<LaunchContext, "signal"> = {
+      repoRoot: resolved,
+      userData,
+      packaged: app.isPackaged,
+      databaseMode: cfg.databaseMode.kind,
+      env,
+      bins: { python: python.python, ffmpeg: ffmpeg.ffmpeg, ffprobe: ffmpeg.ffprobe },
+      diarizationModelDir: diarizationModelDir(bundleDir("models")),
+      summaryEngineDir: bundleDir("llm"),
+      runId: RUN_ID,
+      searchDirs: dirs,
+      logFile: logPathOf,
+    };
+    return { ctx, baseline, defaults };
+  },
+  rotateLogs: () => {
+    for (const id of ["supervisor", "api", "worker", "embed", "postgres"] as const) {
+      rotateIfNeeded(logPathOf(id));
+    }
+  },
+  knownTrees: (ctx) => knownTrees(ctx),
+  reapBeforeStart: (runId, trees) => reapBeforeStart(systemReapDeps({ runId, trees, log: appendSupervisorLog })),
+  passDataGuard: (mine, external) => passDataGuard(mine, external),
+  assembleParts: (cfg, ctx, resolved) => {
+    const wantEmbed = {
+      model: cfg.env.SEARCH_EMBEDDING_MODEL ?? "BAAI/bge-m3",
+      dimension: Number(cfg.env.SEARCH_EMBEDDING_DIM ?? "1024"),
+    };
+    const mode = cfg.databaseMode;
+    const layout = pgLayout(ctx.userData);
+    const binaries = pgBinaries(bundleDir("postgres"));
+    // 감독자의 준비 유예와 상태 창이 **같은** 리더를 쓴다 (같은 값을 본다). 외부 DB
+    // 모드에서는 worker가 이 행을 아예 쓰지 않으므로 리더를 두지 않는다.
+    readiness.setReader(mode.kind === "external" ? null : modelReadinessReader(binaries, layout));
+    const postgres =
+      mode.kind === "external"
+        ? externalPostgresSpec()
+        : embeddedPostgresSpec({
+            binaries,
+            layout,
+            runTool,
+            psInfo,
+            spawnPostmaster: (logFile) => spawnPostmaster({ binaries, layout, logFile, immediateGraceMs: PG_IMMEDIATE_GRACE_MS }),
+            stopOrphan: (pid) => stopOrphanPostmaster(pid, PG_FAST_GRACE_MS, PG_IMMEDIATE_GRACE_MS),
+            log: appendSupervisorLog,
+            // 첫 기동·"다시 시도"·상태 창 재시작이 모두 launch를 지난다 — 모든 postgres launch가 가드를 거친다.
+            // 훅은 저널을 **잇지 않는다**("refuse") — 자동 재시작·상태 창 재시작 때는 API·worker가 떠 있을 수 있어 그 자리에서
+            // data/를 바꾸면 안 된다. 저널을 만나면 restorePending으로 거부하고, 교체는 다음 첫 기동의 가드가 한다.
+            preLaunch: async (signal) => {
+              try {
+                const out = await lifecycle.guard(false, "refuse", signal);
+                // "refuse"에서는 보류가 나올 수 없다 — 타입을 좁히는 가드다. 검사는 두지 않는다: 이 분기에 닿는 호출 경로가 없다.
+                if (out.kind === "hold") throw new ServiceFailure(CAUSES.restorePending.text(), "manual");
+              } finally {
+                appMenu.refresh();
+              }
+            },
+          });
+    // 러너에는 감독자의 ctx.env를 그대로 넘긴다. 상속 env 위에 얹고 HF_TOKEN을 빼는 합성은 러너가 한다
+    // (migration-runner.ts의 nodeChildEnv) — API와 같은 규칙이고, 이 파일에 두면 테스트가 못 본다.
+    // packaged는 번들 러너라 저장소가 필요 없다. dev 러너는 저장소에서 pnpm을 부르므로, 저장소가 없으면
+    // cwd에 닿기 전에 원인을 낸다 — dev에서 저장소가 없으면 app/service-lifecycle의 기동이 resolveRepo 직후
+    // 이미 멈췄으니 타입을 세우는 가드다.
+    const migrationRunner = () => {
+      if (app.isPackaged) return packagedMigrationRunner({ apiDir: path.join(process.resourcesPath, "api"), env: ctx.env, forkFn: forkUtility });
+      if (resolved === null) throw new Error(CAUSES.repoRootMissing.text);
+      return devMigrationRunner({ repoRoot: resolved, env: ctx.env, runTool });
+    };
+    const migrationGate =
+      mode.kind === "external"
+        ? undefined
+        : async (signal: AbortSignal) =>
+            runMigrationGate(
+              {
+                runner: migrationRunner(),
+                runTool,
+                binaries,
+                layout,
+                log: appendSupervisorLog,
+                generation: () => readGeneration(layout.generationFile)?.snapshot ?? null,
+              },
+              signal,
+            );
+    return { postgres, migrationGate, wantEmbed };
+  },
+  buildSupervisor: ({ postgres, migrationGate, wantEmbed }, ctx, trees) => {
+    const readModelReadiness = readiness.reader();
+    return createSupervisor(
+      buildSpecs({
+        postgres,
+        api: {
+          verifyOwnListener,
+          isPortOccupied,
+          cliLauncher,
+          forkFn: forkUtility,
+          onPendingMigrations: () => undefined,
+          onMigrationCheckSkipped: (handle) => migrationWatch.skipped(handle),
+          ...(migrationGate === undefined ? {} : { migrationGate }),
+        },
+        embed: {
+          probe: (url) => probeEmbedContract(url, wantEmbed),
+          freePort,
+          listenerPids,
+          psArgs,
+          log: appendSupervisorLog,
+        },
+        worker: { listExternal: () => listExternalWorkers(trees), stop: stopOwnWorker },
+      }),
+      ctx,
+      {
+        onStatus: (statuses) => statusFeed.render(statuses),
+        log: appendSupervisorLog,
+        // 외부 DB 모드에서는 걸지 않는다 — 그 모드의 worker는 이 행을 아예 쓰지 않고
+        // (LOCALSCRIBE_SHARED_STATE=off), 내장 클러스터의 소켓도 없어 psql이 매번 헛돈다.
+        ...(readModelReadiness === null ? {} : { readModelReadiness }),
+        // worker 재시작(크래시·사람이 누른 재시작 둘 다) 전에 앞 supervisor의 --once 자식을 거둔다.
+        // runId·trees·log는 위 reapBeforeStart와 같은 것을 쓴다 — 별도 ReapDeps를
+        // 만들지 않는다.
+        reapOwnOnce: () => reapOwnOnceChildren(systemReapDeps({ runId: ctx.runId, trees, log: appendSupervisorLog })),
+      },
+    );
+  },
+  runDataGuard: (external, journal, signal) => {
+    const layout = pgLayout(app.getPath("userData"));
+    const binaries = pgBinaries(bundleDir("postgres"));
+    const pause = parsePauseStep(process.env.LOCALSCRIBE_RESTORE_PAUSE_AFTER_STEP);
+    const env = pgToolEnv();
+    return runDataGuard(
+      {
+        packaged: app.isPackaged,
+        external,
+        journal,
+        currentBuild: currentBuildId(),
+        buildInfoFile: path.join(process.resourcesPath, "build-info.json"),
+        layout,
+        readControldata: async (pgdata, sig) => {
+          const r = await runTool(binaries.pgControldata, ["-D", pgdata], { env, deadlineMs: PG_TOOL_DEADLINES.controldata, signal: sig });
+          if (!toolOk(r)) throw new Error(describeToolFailure("pg_controldata", r));
+          return r.stdout;
+        },
+        lock: {
+          layout,
+          psInfo,
+          stopOrphan: (pid) => stopOrphanPostmaster(pid, PG_FAST_GRACE_MS, PG_IMMEDIATE_GRACE_MS),
+          log: appendSupervisorLog,
+        },
+        clone: makeClone(runTool),
+        now: () => new Date(),
+        log: appendSupervisorLog,
+        pauseAfterStep:
+          pause === null
+            ? undefined
+            : async (step) => {
+                if (step !== pause) return;
+                appendSupervisorLog(`되돌리기: 실측용 대기 60초 — ${step}`);
+                await new Promise((resolve) => setTimeout(resolve, 60_000));
+              },
+      },
+      signal,
+    );
+  },
+  removeApiFile: (): Promise<void> | undefined => statusFeed.removeApiFile(),
+  takeVite: () => rendererTarget.takeVite(),
+  askGraceExpired: () => askGraceExpired(),
+  stopAndReap: (stop, target) => stopThenReap(stop, quitReapDeps(target, appendSupervisorLog)),
+  descendants: (pid) => descendantPids(pid),
+});
+
+
+function currentBuildId(): string | null {
+  if (!app.isPackaged) return null;
+  try {
+    const info = parseBuildInfo(fs.readFileSync(path.join(process.resourcesPath, "build-info.json"), "utf8"));
+    return info === null ? null : buildIdOf(info);
+  } catch {
+    return null;
+  }
+}
+
+const localTime = (iso: string) => new Date(iso).toLocaleString(dateLocale(), { dateStyle: "medium", timeStyle: "short" });
+
+function restoreAllowedNow(): boolean {
+  const knownDbMode = lifecycle.knownDbMode();
+  if (knownDbMode === null) return false;
+  const layout = pgLayout(app.getPath("userData"));
+  return restoreMenuEnabled({
+    external: knownDbMode === "external",
+    restorable: restorableSnapshots(layout.snapshots, PG_MAJOR),
+    journalPresent: readJournal(layout.restoreJournal).kind !== "none",
+  });
+}
+
+const appMenu = createMenuWiring({
+  install: installMenu,
+  state: () => ({
+    restoreEnabled: restoreAllowedNow(),
+    language: languageBridge.current(),
+    meetingDetection: detectionStore.enabled(),
+  }),
+});
+
+/** 앱이 정한 API origin. 감독자의 런타임에서 읽는다 — 전역 변수를 따로 두면 갈린다. */
+function currentApiOrigin(): string | null {
+  return lifecycle.supervisor()?.runtimeOf("api")?.result?.api?.origin ?? null;
+}
+
+function currentApiTarget(): ApiTarget | null {
+  const status = lifecycle.supervisor()?.statuses().find((s) => s.id === "api");
+  const api = lifecycle.supervisor()?.runtimeOf("api")?.result?.api;
+  if (status?.process !== "running" || api === undefined) return null;
+  return { base: `${api.origin}/api`, instance: api.instance };
+}
+
+function allowedOrigins(): string[] {
+  // packaged 화면은 API 포트와 무관한 localscribe://app에서 뜬다.
+  if (app.isPackaged) return [APP_ORIGIN];
+  const list: string[] = [];
+  const origin = currentApiOrigin();
+  if (origin !== null) list.push(origin);
+  list.push(VITE_ORIGIN);
+  return list;
+}
+
+function logPathOf(id: ServiceId | "supervisor"): string {
+  return path.join(app.getPath("userData"), "logs", `${id}.log`);
+}
+
+/** 감독자 자신의 판단 기록. 자식의 stdout이 아니라 앱이 무엇을 왜 했는지가 여기 남는다. */
+function appendSupervisorLog(line: string): void {
+  try {
+    const file = logPathOf("supervisor");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // 앱은 몇 주씩 떠 있다 — 기동 때만 돌리면 끝없이 자란다. 줄이 드물어 stat 한 번은 싸다.
+    rotateIfNeeded(file);
+    fs.appendFileSync(file, `${new Date().toISOString()} ${line}\n`);
+  } catch {
+    // 로그를 못 쓰는 것은 앱이 죽을 이유가 아니다 (makeSink와 같은 규칙).
+  }
+}
+
+function createWindow(): BrowserWindow {
+  const created = new BrowserWindow({
+    width: 1280,
+    height: 860,
+    // fe AppShell의 min-w보다 좁으면 창 안에 가로 스크롤이 생긴다.
+    minWidth: 1180,
+    minHeight: 600,
+    title: "LocalScribe",
+    backgroundColor: windowBackground(nativeTheme.shouldUseDarkColors),
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  applyNavigationBoundary(created, allowedOrigins);
+  stopOnRendererReset(created.webContents, () => systemAudio.stopAll());
+  // ⌘R 뒤의 새 문서는 새 __localscribe_desktop을 갖는다 — 다시 붙여야 화면 언어 다리가 새 문서에 닿는다.
+  // 첫 로드는 reattachWindow가 붙인다(그때는 아직 updateTarget이 서기 전이라 여기서는 건너뛴다).
+  // 셸 화면(file://)으로 돌아간 창은 showShell이 updateTarget을 null로 내리므로 붙지 않는다.
+  created.webContents.on("did-finish-load", () => {
+    if (mainWindow.updateTarget() === created && !created.isDestroyed()) {
+      languageBridge.attach(created);
+      detection.reevaluate();
+    }
+  });
+  // 화면 로드 실패·멈춤은 사용자에게 흰 화면·바람개비로만 보인다 — 로그에 남긴다.
+  // 멈춤에는 자동으로 손대지 않는다: 긴 동기 작업이 끝나면 돌아오고, 다시 불러오면 그 작업을 잃는다.
+  created.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    const line = describeFailLoad({ errorCode, errorDescription, validatedURL, isMainFrame });
+    if (line !== null) appendSupervisorLog(line);
+  });
+  created.on("unresponsive", () => appendSupervisorLog("창이 응답하지 않습니다 (unresponsive)."));
+  created.on("responsive", () => appendSupervisorLog("창이 다시 응답합니다 (responsive)."));
+  // 렌더러가 죽으면 창이 검은 화면으로 남는다.
+  let prompting = false;
+  created.webContents.on("render-process-gone", (_event, details) => {
+    const action = decideRendererGone({
+      reason: details.reason,
+      quitting: quitCoordinator.isQuitting(),
+      destroyed: created.isDestroyed(),
+      prompting,
+    });
+    appendSupervisorLog(
+      `창의 렌더러가 종료되었습니다 (${details.reason}, exitCode ${details.exitCode})${action === "prompt" ? " — 다시 불러오기를 묻습니다." : "."}`,
+    );
+    if (action !== "prompt") return;
+    prompting = true;
+    void ask(rendererGoneDialogOptions(), created)
+      .then(({ response }) => {
+        if (rendererGoneChoice(response) === "reload" && !created.isDestroyed()) created.webContents.reload();
+      })
+      .catch((e: unknown) => appendSupervisorLog(`다시 불러오기를 묻지 못했습니다 — ${reasonOf(e)}`))
+      .finally(() => {
+        prompting = false;
+      });
+  });
+  return created;
+}
+
+/**
+ * 창을 만들고 전역과 'closed'를 잇는다. whenReady와 activate가 같은 세 줄을 각각 갖고 있었고,
+ * 한쪽만 고치는 사고가 나기 쉽다.
+ */
+function openWindow(): BrowserWindow {
+  const created = mainWindow.open();
+
+  // 창 닫기 ≠ 종료. 다만 창을 닫으면 렌더러가 죽어 녹음이 끊기므로, 녹음 중에만 ⌘Q와 같은
+  // 확인과 같은 핸드셰이크를 건다. 분석 중에는 아무것도 하지 않는다 — 창을
+  // 닫아도 분석은 계속되고, 그것이 의도한 동작이다.
+  //
+  // preventDefault는 **동기로** 불러야 하는데 "녹음 중인가"는 렌더러에 물어야 해서
+  // 비동기다. 그래서 첫 close는 무조건 막고, 래치를 올린 채 판정한 뒤 다시 닫는다 —
+  // 녹음 중이 아니면 그 왕복이 몇 밀리초라 사람 눈에는 그냥 닫힌 것과 같다.
+  //
+  // 래치는 **진입에서** 올린다. 완료 시점에만 올리면 핸드셰이크(HANDSHAKE_TIMEOUT_MS) 동안 창이
+  // 정상 상호작용 상태라, 그때 ⌘W나 빨간 버튼을 다시 누르면 두 번째 흐름이 시작된다 —
+  // 렌더러는 아직 중지 중이라 isRecording()이 또 true를 돌려주므로 **사용자가 같은
+  // 질문을 두 번 받는다.** 더 나쁜 꼬리도 있다: 먼저 끝난 쪽이 창을 파괴하면 나중 쪽의
+  // close()는 파괴된 BrowserWindow 호출이라 TypeError를 던지고, 그 예외는 아래 catch를
+  // 타는데 catch가 **다시** 닫으므로 catch 자체가 던져 main 프로세스의 unhandled
+  // rejection이 된다.
+  const latch = flows.forWindow();
+  created.on("close", (event) => {
+    const gate = latch.press();
+    // 종료 경로가 닫는 창(quitFlow가 이미 확인도 핸드셰이크도 했다)과 창 닫기 흐름이 방금 닫기로 한 창은
+    // 건드리지 않는다 — 여기서 또 물으면 사용자가 같은 질문을 두 번 받는다.
+    if (gate === "let-it-close") return;
+    event.preventDefault();
+    if (gate === "ignore") {
+      // 흐름이 도는 중의 ⌘W. 통과시키면 창이 파괴돼 녹음의 꼬리를 잃고,
+      // 새 흐름을 시작하면 같은 질문을 두 번 받는다. 그 흐름이 종료여도 같다.
+      appendSupervisorLog(
+        flows.running() === "quit"
+          ? "종료를 마무리하는 중에 창 닫기를 눌렀습니다 — 진행 중인 마무리를 기다립니다."
+          : "창을 닫는 중에 닫기를 다시 눌렀습니다 — 진행 중인 마무리를 기다립니다.",
+      );
+      return;
+    }
+    const closeNow = () => {
+      latch.allow();
+      if (created.isDestroyed()) return;
+      created.close();
+    };
+    // 확인·핸드셰이크 중에 카드 시작이 끼어들면 안 된다. 닫은 뒤에도 앱은 살아 있으므로 어느 쪽으로 끝나든 푼다.
+    detectionControl.suspend("close");
+    void runCloseFlow({
+      isRecording: () => isRecordingIn(created),
+      confirm: async (message) => {
+        const { response } = await ask(
+          {
+            type: "question",
+            buttons: [tr("닫기"), tr("취소")],
+            defaultId: 1,
+            cancelId: 1,
+            message: tr("창을 닫으시겠습니까?"),
+            detail: message,
+          },
+          created,
+        );
+        return response === 0;
+      },
+      stopRecording: () => stopRecordingIn(created),
+      handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS,
+      flushNotes: () => flushNotesIn(created),
+      noteFlushTimeoutMs: NOTE_FLUSH_TIMEOUT_MS,
+      log: appendSupervisorLog,
+      close: closeNow,
+    }).catch((e: unknown) => {
+      // 여기서 삼키면 창이 영영 안 닫힌다 — preventDefault를 이미 불렀기 때문이다.
+      // 핸드셰이크 실패가 종료를 막지 않는 것과 같은 규칙을 창에도 적용한다: 닫는다.
+      // API는 살아 있으므로 sweeper가 90초 뒤 봉인한다. 반대 선택(창을 열어 둔다)도
+      // 방어 가능해 한 번 올렸고, **한 번 실패한 모달 뒤에 사용자를 가두는 것보다 종료
+      // 경로와의 일관성이 낫다**는 판정을 받았다. 다시 뒤집지 않는다.
+      appendSupervisorLog(`창을 닫는 중 예외 — ${reasonOf(e)}`);
+      closeNow();
+    }).finally(() => {
+      // "취소"면 다음 ⌘W가 다시 물어야 하고, 창을 실제로 닫았으면 이제
+      // ⌘Q가 먹어야 한다 — running은 종료 흐름과 공유라, 닫힌 창이 그것을 쥔 채 사라지면
+      // 앱을 영영 끌 수 없다. (예전의 `if (!closed) closing = false`를 옮기면 그 결함이다.)
+      latch.settle();
+      detectionControl.resume("close");
+    });
+  });
+  return created;
+}
+
+/**
+ * 준비 화면을 띄운다. showStatus를 직접 부르지 않는 이유: mainWindow.showShell이 부착 래치(attached·updateTarget)를
+ * 먼저 내려야, 창이 다시 셸 화면을 보고 있다는 사실을 app/status-feed의 mayRender가 알고 그 뒤의 상태 변화가 화면에 닿는다.
+ */
+function showShell(target: BrowserWindow, status: ShellStatus): Promise<void> {
+  return mainWindow.showShell(target, status);
+}
+
+function ownWorkerHandle() {
+  return lifecycle.supervisor()?.runtimeOf("worker")?.result?.handle ?? undefined;
+}
+
+/**
+ * 분석 중인가 — 앱이 소유한 worker에 `--once` 자식이 있는가. 새 API 엔드포인트를 만들지
+ * 않는다. 외부 worker가 하는 일은 우리가 소유하지 않으므로 판정 대상이 아니다.
+ *
+ * 판정 자체는 services/worker-discovery.ts의 hasOnceChild에 있다. 여기 남는 것은 ps 왕복뿐이다.
+ */
+async function isAnalysing(): Promise<Analysing> {
+  const pid = ownWorkerHandle()?.pid;
+  if (pid === undefined) return false;
+  try {
+    const tree = await descendantPids(pid);
+    if (tree.size === 0) return false;
+    const { stdout } = await execFileAsync("/bin/ps", ["-axo", "pid,command"], { timeout: 2_000 });
+    return hasOnceChild(stdout, tree);
+  } catch {
+    // 모른다 — "아니오"로 보면 분석 중에 확인 없이 끈다. 묻는 쪽(quit-flow)이 모름을 따로 말한다.
+    return "unknown";
+  }
+}
+
+/**
+ * 창 하나를 렌더러 왕복의 대상으로 — 판단은 windows/recording-bridge.ts에 있다(여기 두면 테스트가 부를 수 없다).
+ *
+ * `isCrashed()`가 렌더러 사망을 본다. 죽은 렌더러의 executeJavaScript는 거부도 해결도 하지 않아, 이것이
+ * 없으면 묻기가 "녹음 중"으로 닫혀 확인창이 뜨고 메모·핸드셰이크가 상한(5초·90초)을 끝까지 쓴다. 새로고침으로
+ * 렌더러가 다시 뜨면 거짓으로 돌아온다. `isDestroyed()`가 먼저 걸러 파괴된 webContents에는 닿지 않는다.
+ */
+function rendererOf(target: BrowserWindow): RendererTarget {
+  return {
+    isDestroyed: () => target.isDestroyed(),
+    isGone: () => target.webContents.isCrashed(),
+    run: (js) => target.webContents.executeJavaScript(js),
+  };
+}
+
+/** 녹음 중인가. 전역 창(`mainWindow.current()`)이 아니라 창을 받는다 — 창 닫기 경로는 닫히려는 **그 창**에 물어야 한다. */
+function isRecordingIn(target: BrowserWindow): Promise<boolean> {
+  return isRecordingInRenderer(rendererOf(target), {
+    timeoutMs: RENDERER_ASK_TIMEOUT_MS,
+    onTimeout: () =>
+      appendSupervisorLog(
+        `렌더러가 ${RENDERER_ASK_TIMEOUT_MS}ms 안에 "녹음 중인가"에 답하지 않았습니다 — 녹음 중으로 보고 진행합니다.`,
+      ),
+  });
+}
+
+function stopRecordingIn(target: BrowserWindow): Promise<{ stopped: boolean; reason?: string }> {
+  return stopRecordingInRenderer(rendererOf(target));
+}
+
+function flushNotesIn(target: BrowserWindow): Promise<void> {
+  return flushNotesInRenderer(rendererOf(target));
+}
+
+/**
+ * 대화상자를 띄운다. 창이 있으면 그 창에 붙인다.
+ *
+ * 창이 없을 때 **띄우기는 한다** — announceRestartNotice가 같은 상황에서 띄우지 않는 것과
+ * 반대인데, 둘의 성격이 다르기 때문이다. 그쪽은 앱이 스스로 꺼내는 안내라
+ * 방금 창을 닫은 사람 앞에 부모 없는 모달로 뜨면 안 되지만, 부모를 넘기지 않는 셋(confirmQuit·askGraceExpired·
+ * showQuitNotice)은 **사용자가 방금 한
+ * 행동(⌘Q·메뉴)에 대한 직접적인 응답**이다. 창을 닫고 Dock에서 ⌘Q를 누르는 것은 평범한
+ * 경로이고, 그때 아무것도 묻지 않으면 녹음·분석 확인이 통째로 사라진다.
+ */
+function ask(
+  options: Electron.MessageBoxOptions,
+  parent: BrowserWindow | null = mainWindow.current(),
+): Promise<Electron.MessageBoxReturnValue> {
+  const target = parent !== null && !parent.isDestroyed() ? parent : null;
+  return modals.track(target === null ? dialog.showMessageBox(options) : dialog.showMessageBox(target, options));
+}
+
+async function confirmQuit(message: string): Promise<boolean> {
+  const { response } = await ask({
+    type: "question",
+    buttons: [tr("종료"), tr("취소")],
+    defaultId: 1,
+    cancelId: 1,
+    message: tr("LocalScribe를 종료하시겠습니까?"),
+    detail: message,
+  });
+  return response === 0;
+}
+
+/**
+ * 유예 초과 질문. 어댑터(stopOwnWorker)는 이 콜백을 그대로 전달만 한다.
+ */
+async function askGraceExpired(): Promise<boolean> {
+  // 지금 `--once` 자식이 있으면 정상적으로 마무리 중이라는 뜻이다. 두 경우를 한 문구로
+  // 합치면 진행이 잘 되고 있는 사람에게 "응답하지 않습니다"라고 말하게 된다.
+  const prompt = graceExpiryPrompt(await isAnalysing());
+  const { response } = await ask({
+    type: "question",
+    buttons: [tr("계속 기다리기"), tr("지금 강제 종료")],
+    defaultId: 0,
+    cancelId: 0,
+    message: prompt.message,
+    detail: prompt.detail,
+  });
+  return response === 1;
+}
+
+async function showQuitNotice(notice: QuitNotice): Promise<void> {
+  await ask({
+    type: "warning",
+    buttons: [tr("확인")],
+    message: notice.message,
+    detail: notice.detail,
+  });
+}
+
+function stopOwnWorker(result: LaunchResult, plan: StopPlan): Promise<StopOutcome> {
+  const handle = result.handle;
+  if (handle === null) return Promise.resolve({ stopped: true, leaked: [] });
+  return stopWorkerProcess(handle, {
+    graceMs: Math.max(plan.graceMs, WORKER_GRACE_MS),
+    pollMs: 200,
+    signal: (pid, sig) => {
+      try {
+        process.kill(pid, sig);
+      } catch (e) {
+        // 이미 죽었으면 ESRCH — 정상이라 적지 않는다. 그 밖(EPERM 등)은 신호가 닿지 않았다는
+        // 뜻이라 조용히 삼키면 종료가 왜 안 끝났는지 아무 흔적도 남지 않는다.
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code !== "ESRCH") appendSupervisorLog(`worker 신호 ${sig} → ${pid} 실패 — ${reasonOf(e)}`);
+      }
+    },
+    descendants: descendantPids,
+    // 묻지 않고 감독자가 준 것을 **그대로** 넘긴다. `?? false`로 감싸지 않는다 — 이제
+    // false는 "포기한다"가 아니라 "한 번 더 기다린다"라서, 물어볼 사람이 없는 호출자
+    // (supervisor의 기동 실패 정리)에 그 기본값을 씌우면 아무도 답하지 않는 루프가 된다.
+    // undefined를 undefined로 두는 것이 곧 "물을 데가 없으면 강제하지 않는다"다.
+    onGraceExpired: plan.onGraceExpired,
+    knownDescendants: lifecycle.knownDescendants(),
+    // packaged main에는 콘솔 싱크가 없다. 스냅샷 실패 기록이 사라지지 않게 로그로 보낸다.
+    log: appendSupervisorLog,
+  });
+}
+
+/**
+ * 서비스 상태 창 (메뉴 → 서비스 → 서비스 상태). LocalScribe 화면이 붙은 뒤에는 준비 화면이 더 이상
+ * 그려지지 않으므로(shell-latch.ts) 앱을 쓰는 동안 상태를 볼 곳이 이것뿐이다.
+ *
+ * 수명·갱신·자동으로 띄우는 규칙은 status-window.ts에, 그리는 재료는 status-view.ts에 있다.
+ * 여기 남는 것은 electron 잎과 전역을 읽는 일이다.
+ */
+const statusWindow = createStatusWindow<BrowserWindow>({
+  create: (focus) =>
+    createServicesWindow(focus, (e) => appendSupervisorLog(`상태 창을 열지 못했습니다 — ${reasonOf(e)}`)),
+  alive: (w) => !w.isDestroyed(),
+  focus: (w) => {
+    if (w.isMinimized()) w.restore();
+    w.show();
+    w.focus();
+  },
+  onLoad: (w, listener) => w.webContents.on("did-finish-load", listener),
+  onClosed: (w, listener) => w.on("closed", listener),
+  run: (w, script) => w.webContents.executeJavaScript(script),
+  view: () => servicesViewNow(),
+  statuses: () => lifecycle.supervisor()?.statuses() ?? [],
+  mayAutoOpen: () => {
+    const w = mainWindow.current();
+    return mayAutoOpen({
+      quitting: quitCoordinator.isQuitting(),
+      hasWindow: w !== null && !w.isDestroyed(),
+      rendererAttached: w !== null && !w.isDestroyed() && !mayRenderShell(mainWindow.attached(), w),
+    });
+  },
+  onAction: (action) => statusActions.handle(action),
+  // 묻는 고리가 끝났다 — 창은 떠 있는데 버튼이 죽었다. 로그에만 적으면 사람은 그 사실을 알 길이
+  // 없다. 화면이 마지막으로 그려질 때 이 줄을 얹는다.
+  onAskFailed: (reason) => statusActions.askFailed(reason),
+  log: appendSupervisorLog,
+});
+
+const languageBridge = createLanguageBridge<BrowserWindow>({
+  run: (w, script) => w.webContents.executeJavaScript(script),
+  alive: (w) => !w.isDestroyed(),
+  initial: () =>
+    makeUiLanguageStore(app.getPath("userData")).read() ?? pickUiLanguage(app.getPreferredSystemLanguages()),
+  save: (lang) => makeUiLanguageStore(app.getPath("userData")).write(lang),
+  onChange: () => appMenu.refresh(),
+  log: appendSupervisorLog,
+});
+setLanguageSource(() => languageBridge.current());
+
+/** 회의 감지 켜고 끄기. 첫 읽기는 메뉴를 그릴 때다. */
+const detectionStore = makeDetectionStateStore(app.getPath("userData"), appendSupervisorLog);
+
+/**
+ * 붙은 창을 렌더러 호출의 대상으로 — 판단은 windows/renderer-call.ts. 붙은 창(`updateTarget`)은 렌더러가
+ * 죽어도 내리지 않는다: 대화상자의 "다시 불러오기"가 같은 창을 되살리고 did-finish-load가 감지를 다시 판단한다.
+ */
+function attachedRenderer(): LiveRenderer | null {
+  const target = mainWindow.updateTarget();
+  if (target === null) return null;
+  return {
+    isDestroyed: () => target.isDestroyed(),
+    isCrashed: () => target.webContents.isCrashed(),
+    run: (js, userGesture) => target.webContents.executeJavaScript(js, userGesture),
+    onGone(listener) {
+      // 파괴된 창에서는 webContents 접근이 던진다 — 붙일 때 한 번 잡아 둔다(runUntilGone이 파괴를 먼저 걸렀다).
+      const contents = target.webContents;
+      contents.on("render-process-gone", listener);
+      contents.on("destroyed", listener);
+      return () => {
+        contents.off("render-process-gone", listener);
+        contents.off("destroyed", listener);
+      };
+    },
+  };
+}
+
+function runInAttached(script: string, opts: RunOptions): Promise<unknown> {
+  return runUntilGone(attachedRenderer(), script, opts);
+}
+
+const detection = createMeetingDetection({
+  targets: DETECTION_TARGETS,
+  setTimer,
+  ready: () => isRendererAlive(attachedRenderer()),
+  now: Date.now,
+  show: (view) => {
+    if (view.kind === "prompt") pillWindow.forget();
+    if (view.kind === "pill") {
+      detectWindow.hide();
+      pillWindow.show(view);
+    } else {
+      pillWindow.hide();
+      detectWindow.show(view);
+    }
+  },
+  hide: () => {
+    pillWindow.hide();
+    detectWindow.hide();
+  },
+  ...createRendererCalls({
+    run: runInAttached,
+    stopRecording: () => {
+      const target = mainWindow.updateTarget();
+      return target === null
+        ? Promise.resolve({ stopped: false, reason: "창이 이미 없습니다." })
+        : stopRecordingIn(target);
+    },
+    reveal: () => {
+      const target = mainWindow.updateTarget();
+      if (target === null || target.isDestroyed()) return;
+      target.show();
+      target.focus();
+      // 사용자가 카드를 직접 눌렀다 — 다른 앱(Zoom)이 활성이어도 가져온다.
+      app.focus({ steal: true });
+    },
+    askTimeoutMs: RENDERER_ASK_TIMEOUT_MS,
+    handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS,
+    log: appendSupervisorLog,
+  }),
+  log: appendSupervisorLog,
+});
+
+const detectWindow = createDetectWindow<BrowserWindow>({
+  create: () =>
+    createDetectBrowserWindow((e) => appendSupervisorLog(`감지 카드를 열지 못했습니다 — ${reasonOf(e)}`), pillWindow.anchor()),
+  alive: (w) => !w.isDestroyed(),
+  close: (w) => w.close(),
+  onLoad: (w, listener) => w.webContents.on("did-finish-load", listener),
+  onClosed: (w, listener) => w.on("closed", listener),
+  run: (w, script) => w.webContents.executeJavaScript(script),
+  lang: () => languageBridge.current(),
+  onAction: ({ token, action }) => detection.onCard(token, action),
+  log: appendSupervisorLog,
+});
+
+const pillWindow = createPillWindow<BrowserWindow>({
+  create: (bounds) =>
+    createPillBrowserWindow(bounds, (e) => appendSupervisorLog(`녹음 표시를 열지 못했습니다 — ${reasonOf(e)}`)),
+  alive: (w) => !w.isDestroyed(),
+  close: (w) => w.close(),
+  onLoad: (w, listener) => w.webContents.on("did-finish-load", listener),
+  onClosed: (w, listener) => w.on("closed", listener),
+  run: (w, script) => w.webContents.executeJavaScript(script),
+  bounds: (w) => w.getBounds(),
+  setBounds: (w, r) => w.setBounds(r, false),
+  workAreas: () => screen.getAllDisplays().map((d) => d.workArea),
+  cursorArea: () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
+  saved: () => detectionStore.pillPosition(),
+  save: (p) => detectionStore.setPillPosition(p),
+  labels: () => {
+    const lang = languageBridge.current();
+    return { stop: t(lang, "detect.stop"), open: t(lang, "detect.open") };
+  },
+  onAction: (token, action) => detection.onCard(token, action),
+  log: appendSupervisorLog,
+});
+
+const detectionControl = createDetectionControl({
+  detection,
+  loop: createWatchLoop({
+    start: (onEvent) => startMicWatch(micWatchHelperPath(bundleDir("system-audio")), onEvent),
+    onEvent: (e) => detection.onWatch(e),
+    setTimer,
+    log: appendSupervisorLog,
+  }),
+});
+
+/**
+ * 상태 창의 모델 준비 스냅숏과 그 2초 주기 (app/readiness-watch). 타이머는 여기, 모듈 평가 때 건다 — 종료의
+ * 되돌릴 수 없는 지점(beginQuit)이 dispose()로 끈다.
+ */
+const readiness = createReadinessWatch({
+  isQuitting: () => quitCoordinator.isQuitting(),
+  isOpen: () => statusWindow.isOpen(),
+  refresh: () => statusWindow.refresh(),
+  every: (fn, ms) => {
+    const timer = setInterval(fn, ms);
+    timer.unref?.();
+    return { cancel: () => clearInterval(timer) };
+  },
+});
+
+const rendererTarget = createRendererTarget({
+  packaged: app.isPackaged,
+  appOrigin: APP_ORIGIN,
+  repoRoot: () => lifecycle.repoRoot(),
+  launchVite: (cwd, apiBaseUrl) => launchVite({ cwd, apiBaseUrl }),
+  probe: async () => {
+    try {
+      const res = await fetch(VITE_ORIGIN, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+      return res.status < 500 ? "ready" : "no-response";
+    } catch {
+      return "no-response";
+    }
+  },
+  stopGraceMs: STOP_GRACE_MS,
+});
+
+/**
+ * 소유권 판정 메커니즘 (a) — 스폰 전 사전 점검.
+ * 후보 포트에 이미 응답하는 무언가가 있으면 자식을 아예 띄우지 않고 다음 포트로
+ * 넘어간다. 값싸고, 흔한 경우(외부 API가 이미 그 포트를 쥐고 있음)를 스폰조차 없이
+ * 막는다. apiSpec.launch()가 매번 새 포트에 대해 부르므로 경쟁은 "점검 뒤 자식이 bind하는
+ * 사이" 창 하나뿐이고, 그 창은 메커니즘 (b)가 닫는다.
+ */
+function isPortOccupied(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect({ port, host: "127.0.0.1" });
+    const settle = (occupied: boolean) => {
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(occupied);
+    };
+    socket.once("connect", () => settle(true));
+    socket.once("error", () => settle(false));
+    socket.setTimeout(PROBE_TIMEOUT_MS, () => settle(false));
+  });
+}
+
+/**
+ * 소유권 판정 메커니즘 (b)의 배선. 판정(우리 자식인지 보는 그 한 줄, 조회 실패를 "아니오"로
+ * 닫는 규칙)은 process/own-listener.ts에 있다 — 여기 두면 electron을 값으로 import하는 이
+ * 파일이라 어떤 테스트도 그것을 부를 수 없고, 술어를 `true`로 바꿔도 초록불이 유지된다
+ * listExternalWorkers와 같은 분리다.
+ */
+function verifyOwnListener(port: number, childPid: number | undefined): Promise<boolean> {
+  return checkOwnListener({ listeners: listenerPids, descendants: descendantPids }, port, childPid);
+}
+
+/**
+ * 감독자에 넘기는 배선. 판정 자체(우리 것을 빼는 두 줄 포함)는 services/worker-discovery.ts에
+ * 있다 — 여기 두면 electron을 값으로 import하는 이 파일이라 어떤 테스트도 그것을 부를 수
+ * 없고, `ours.add(pid)`를 빠뜨려도 초록불이 유지된다. `trees`는 공백 든 설치 경로를 접두사로 잘라
+ * 읽는 데만 쓴다.
+ */
+function listExternalWorkers(trees: readonly KnownTree[]): Promise<number[]> {
+  return scanExternalWorkers({
+    ps: psArgs,
+    ownPid: () => lifecycle.supervisor()?.runtimeOf("worker")?.result?.handle?.pid,
+    descendants: descendantPids,
+    interpreters: trees.map((t) => t.python),
+    runId: RUN_ID,
+  });
+}
+
+/**
+ * 번들 트리 하나. packaged는 `Resources/<이름>`, dev는 build-*.sh가 스테이징한 `desktop/build/<이름>`이다.
+ * electron-builder의 `extraResources: - from: build`가 그 둘을 같은 모양으로 만든다.
+ */
+function bundleDir(name: "postgres" | "python" | "ffmpeg" | "models" | "cli" | "system-audio" | "llm"): string {
+  return app.isPackaged ? path.join(process.resourcesPath, name) : path.join(app.getAppPath(), "build", name);
+}
+
+/**
+ * CLI·MCP 연동은 꺼 둔다. 연결하면 클라우드에서 도는 AI 도구(Claude Code·Codex)가 회의 내용을 읽을 수 있어,
+ * "회의 내용은 이 Mac 밖으로 나가지 않는다"는 약속과 어긋난다. null이면 API가 연동 화면을 닫는다.
+ */
+function cliLauncher(): string | null {
+  return null;
+}
+
+/** model_readiness 한 행을 읽는 psql의 상한. 로컬 소켓 SELECT 하나라 넉넉하고, ⌘Q가 이만큼만 늦는다. */
+const MODEL_READINESS_QUERY_MS = 5_000;
+
+/**
+ * 감독자의 준비 유예가 읽는 `app_setting.model_readiness`.
+ *
+ * 번들 `psql`로 **읽기만** 한다 — 클러스터 판정과 같은 도구·같은 env이고, 앱에는 pg
+ * 클라이언트 의존이 없다. 감독자에
+ * API를 물리지 않는 것이 이 배선의 요점이다.
+ *
+ * 돌려주는 것은 **psql이 찍은 텍스트 그대로**다. 해석은 services/model-readiness.ts가 한다 —
+ * 이 파일은 vitest가 부르지 못하므로 여기서 JSON.parse까지 하면 아무도 그것을 검사할 수 없다.
+ * 못 읽으면 null이고, 감독자는 그것을 "받는 중인 모델 없음"으로 읽는다.
+ */
+function modelReadinessReader(binaries: PgBinaries, layout: PgLayout): () => Promise<unknown> {
+  return async () => {
+    const r = await runTool(
+      binaries.psql,
+      ["-X", "-A", "-t", "-h", layout.runDir, "-U", DB_SUPERUSER, "-d", DB_NAME,
+       "-c", `SELECT value FROM app_setting WHERE key = '${MODEL_READINESS_KEY}'`],
+      { env: pgToolEnv(), deadlineMs: MODEL_READINESS_QUERY_MS },
+    );
+    if (r.code !== 0) return null;
+    const out = r.stdout.trim();
+    return out === "" ? null : out;
+  };
+}
+
+/** 상태 창의 postgres 줄에 싣는 디버깅 접속 명령. 번들 psql을 쓴다 — Homebrew psql이 없는 맥이다. */
+function debugCommand(): string {
+  const layout = pgLayout(app.getPath("userData"));
+  return `"${pgBinaries(bundleDir("postgres")).psql}" -h "${layout.runDir}" -U ${DB_SUPERUSER} ${DB_NAME}`;
+}
+
+function currentDatabaseMode(): DatabaseMode | null {
+  return lifecycle.launchContext()?.mode ?? null;
+}
+
+/**
+ * 번들 python이 쓸 userData 쪽 준비. 실패해도 기동을 막지 않고 한 줄 남긴다.
+ *
+ * - `<userData>/pycache`: PYTHONPYCACHEPREFIX의 자리. 쓰기 불가한 prefix는 **오류 없이
+ *   무캐시로 강등된다**(실측) — 조용히 느려지므로 만들지 못했거나 이미 있는데 쓸 수 없다는 사실을 남긴다.
+ *   mkdirSync(recursive)는 이미 있는 디렉터리에 성공하므로 쓰기·탐색 권한을 따로 본다.
+ * - `<userData>/.env`: worker의 Settings가 cwd의 .env를 읽는다(be/worker/localscribe_worker/config.py).
+ *   pydantic-settings는 환경변수를 먼저 보므로 자식 env(앱이 넣는 값과 물려받은 env)에 있는 키는 env가 이긴다.
+ *   worker가 아는 설정 중 자식 env에 없는 키만 이 파일의 값이 그대로 설정이 된다(값이 잘못되면 설정 파싱이
+ *   실패한다. 모르는 키는 무시된다). 그래서 있으면 알린다. 앱은 그 파일을 만들지 않는다.
+ */
+function prepareUserDataForPython(userData: string): void {
+  const pycache = pycachePrefix(userData);
+  try {
+    fs.mkdirSync(pycache, { recursive: true });
+    fs.accessSync(pycache, fs.constants.W_OK | fs.constants.X_OK);
+  } catch (e) {
+    appendSupervisorLog(
+      `바이트코드 캐시 폴더(${pycache})를 만들거나 쓸 수 없습니다 — Python이 캐시 없이 돌아 느려질 수 있습니다: ${reasonOf(e)}`,
+    );
+  }
+  if (fs.existsSync(path.join(userData, ".env"))) {
+    appendSupervisorLog(strayDotenvWarning(path.join(userData, ".env")));
+  }
+}
+
+function shellStatusOf(): ShellStatus {
+  return shellStatusFrom({
+    statuses: lifecycle.supervisor()?.statuses() ?? [],
+    restartNotice: lifecycle.restartNotice(),
+    configWarning: lifecycle.configWarning(),
+    externalDatabase: currentDatabaseMode()?.kind === "external",
+    logPathOf,
+    restoreAvailable: restoreAllowedNow(),
+    packaged: app.isPackaged,
+  });
+}
+
+function servicesViewNow() {
+  const mode = currentDatabaseMode();
+  return servicesView({
+    statuses: lifecycle.supervisor()?.statuses() ?? null,
+    restartNotice: lifecycle.restartNotice(),
+    configWarning: lifecycle.configWarning(),
+    externalDatabase: mode?.kind === "external",
+    debugCommand: mode?.kind === "embedded" ? debugCommand() : null,
+    // 상태 창의 postgres 로그 참조는 logs/postgres/ 폴더를 가리킨다. row.log는
+    // logPathOf("postgres")(기동 싱크) 그대로 두고, 이 값은 postgres 자신이 쌓는 로그의 위치를
+    // 옆에 덧붙인다. debugCommand와 같은 길 — 외부 디버그 모드에는 앱의 postgres도 로그도 없다.
+    postgresLogDir: mode?.kind === "embedded" ? pgLayout(app.getPath("userData")).logDir : null,
+    logPathOf,
+    migrationCheckSkipped: migrationWatch.skippedFor(lifecycle.supervisor()?.runtimeOf("api")?.result?.handle),
+    modelReadiness: readiness.entries(),
+    restarting: statusActions.restarting(),
+    actionNotice: statusActions.notice(),
+  });
+}
+
+const statusFeed = createStatusFeed<BrowserWindow>({
+  log: appendSupervisorLog,
+  toStatusWindow: (statuses) => statusWindow.onStatus(statuses),
+  apiLaunch: (): ApiLaunchInfo | null => {
+    const api = lifecycle.supervisor()?.runtimeOf("api")?.result?.api;
+    return api === undefined ? null : { origin: api.origin, instance: api.instance };
+  },
+  makeApiFile: () =>
+    createApiFileSync({
+      dir: app.getPath("userData"),
+      pid: process.pid,
+      version: app.getVersion(),
+      log: appendSupervisorLog,
+    }),
+  shellTarget: () => lifecycle.activeWindow(lifecycle.generation()),
+  mayRender: (target) => mayRenderShell(mainWindow.attached(), target),
+  showShell: (target) => showShell(target, shellStatusOf()),
+});
+
+/**
+ * 창을 다시 연 뒤 화면을 붙인다. 서비스는 띄우지 않는다 — 창을 다시 열 때 start를 부를지(게이트가 내려가 있고 자동
+ * 재시도가 허용될 때)는
+ * app/window-flow.ts의 openWindowFlow가 정하고, 감독자가 이미 있으면 start도 새로 띄우지 않고 그 감독자의
+ * retry()로 간다(app/service-lifecycle).
+ */
+async function reattachWindow(mine: number): Promise<void> {
+  const origin = currentApiOrigin();
+  const target = lifecycle.activeWindow(mine);
+  if (target === null) return;
+  if (origin === null) {
+    // 아직 준비 전이면 준비 화면, 이미 넘어져 멈춰 있으면 그 원인을 보여준다 — "준비 중"을
+    // 계속 걸어 두면 아무도 준비하고 있지 않은데 기다리라고 말하는 셈이다.
+    await showShell(target, shellStatusOf());
+    return;
+  }
+  const loaded = await attachRenderer(mainWindow, target, {
+    stillCurrent: () => lifecycle.activeWindow(mine) === target,
+    target: () => rendererTarget.target(origin),
+    showError: (error) => showShell(target, { state: "failed", detail: error, logPath: logPathOf("api") }),
+    load: (url) => target.loadURL(withUiLanguage(url, languageBridge.current())),
+    attached: () => {
+      updates.onAttached();
+      languageBridge.attach(target);
+      detection.reevaluate();
+    },
+  });
+  if (!loaded) return;
+  // 붙기 전에 넘어진 서비스(번들 python이 없으면 worker는 몇 밀리초 만에 넘어진다)는 그때 실패 화면에
+  // 잠깐 보였을 뿐, 이제 어떤 화면에도 없다. 감독자는 더 낼 상태가 없어 onStatus도 다시 돌지
+  // 않으므로, 붙인 직후 여기서 한 번 더 묻는다.
+  statusWindow.reconsider();
+}
+
+function reasonOf(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * "다시 켜야 바뀌어요"를 대화상자로 띄운다. LocalScribe 화면이 붙은 뒤에는 준비 화면에 뜨지 않고, 상태 창은 열려 있을 때만
+ * 보이므로 바로 알리는 길은 이것이다.
+ *
+ * await하지 않는다. 기다리면 app/service-lifecycle의 startServices가 사용자가 버튼을 누를 때까지 끝나지 않고,
+ * start()의 직렬화 체인(starting)이 그만큼 통째로 밀린다 — 자동 재시도와 메뉴의 재시도가
+ * 사람 손을 기다리게 되는 것은 답이 아니다. 대신 거부를 삼키지 않고 적는다: void 프라미스의
+ * 거부는 Electron main의 uncaught exception이 된다.
+ */
+function announceRestartNotice(mine: number, notice: string): void {
+  const options = {
+    type: "info" as const,
+    message: tr("이 값은 앱을 다시 실행해야 적용됩니다"),
+    detail: notice,
+    buttons: [tr("확인")],
+  };
+  const target = lifecycle.activeWindow(mine);
+  // 창이 없으면 띄우지 않는다. activeWindow가 null인 것은 종료 중이거나, 더 새로운 start()가 세대를
+  // 가져갔거나, 메인 창이 닫혔거나 파괴된 경우이고, 그때 부모 없는 app-modal은 사용자가 방금 닫은 앱을 위해
+  // 화면 한가운데 떠 버린다. passDataGuard는 같은 null에서도 부모 없이 띄운다.
+  // 안내는 로그에 남으므로 사라지지는 않는다.
+  if (target === null) {
+    appendSupervisorLog(`재시작 안내를 띄울 창이 없습니다 — ${notice}`);
+    return;
+  }
+  const shown = modals.track(dialog.showMessageBox(target, options));
+  void shown.catch((e: unknown) => {
+    appendSupervisorLog(`재시작 안내를 띄우지 못했습니다 — ${reasonOf(e)}`);
+  });
+}
+
+const migrationWatch = createMigrationCheckWatch(appendSupervisorLog);
+
+/**
+ * 재시도가 읽는 config.json. 감독자가 실행당
+ * 하나라 재시도 때 여기서 다시 읽는다. 판정(무엇을 반영하고, 무엇을 두고, 무엇을
+ * 한 번만 적는가)은 config-reload.ts에 있다 — 여기 두면 어떤 테스트도 그것을 부를 수 없고,
+ * 실제로 그 자리에 있는 동안 결함 둘이 그 안에서 났다.
+ *
+ * 자식 env만 다시 읽는다. ctx.bins·runId·repoRoot는 여기서 갱신해도 소용이 없다 —
+ * 번들 경로와 모드도 감독자 생성 때 한 번 정해진다. 그것들을
+ * 반영하려면 감독자를 다시 만들어야 하고, 그것은 첫 감독자가 쥔 자식 셋의 유일한 참조를
+ * 버리는 일이라 하지 않는다. 그러므로 실패 화면의 "값을 고치면 다시 시도합니다"가 참인
+ * 범위는 PORT·EMBED_SERVICE_PORT 같은 **자식 env 키**다 — DATABASE_URL·STORAGE_ROOT는 여기 들지
+ * 않는다. 그 둘은 모드(cfg.databaseMode)가 정하는 값이라 baseline에서 애초에 빠져 있고
+ * (withoutDbKeys), 재시도로 config.json을 다시 읽어도 바뀌지 않는다.
+ */
+const reloadConfig = createConfigReloader({
+  load: () => loadConfig(app.getPath("userData")),
+  live: () => {
+    const launchCtx = lifecycle.launchContext();
+    return launchCtx === null
+      ? null
+      : { env: launchCtx.ctx.env, baseline: launchCtx.baseline, defaults: launchCtx.defaults, mode: launchCtx.mode };
+  },
+  log: appendSupervisorLog,
+});
+
+const statusActions = createStatusActions({
+  supervisor: () => lifecycle.supervisor(),
+  refresh: () => statusWindow.refresh(),
+  log: appendSupervisorLog,
+  describe: (e) => reasonOf(e),
+});
+
+/**
+ * 가드를 돌리고 보류면 사람에게 묻는다. true = 기동을 잇는다, false = 종료로 간다.
+ * [이 판으로 계속]은 저널을 지우고 가드를 다시 돌린다 — 그때 새 스냅샷이 뜬다.
+ */
+async function passDataGuard(mine: number, external: boolean): Promise<boolean> {
+  const layout = pgLayout(app.getPath("userData"));
+  for (;;) {
+    let out: GuardOutcome;
+    try {
+      out = await lifecycle.guard(external, "advance", new AbortController().signal);
+    } finally {
+      // 거부로 끝나도 메뉴를 새로 그린다 — 저널이 남았으면 되돌리기를 막아야 한다.
+      appMenu.refresh();
+    }
+    if (out.kind === "proceed") {
+      if (out.notice !== null) {
+        const target = lifecycle.activeWindow(mine);
+        const opts = { type: "info" as const, message: out.notice, buttons: [tr("확인")], defaultId: 0, cancelId: 0 };
+        void modals.track(target === null ? dialog.showMessageBox(opts) : dialog.showMessageBox(target, opts));
+      }
+      return true;
+    }
+    const d = holdDialog(out, localTime);
+    const target = lifecycle.activeWindow(mine);
+    const { response } = await modals.track(target === null ? dialog.showMessageBox(d.options) : dialog.showMessageBox(target, d.options));
+    const choice = d.choices[response] ?? "quit";
+    if (choice === "continue") {
+      releaseHold(layout);
+      continue;
+    }
+    app.quit();
+    return false;
+  }
+}
+
+// 시스템 오디오 스킴(IPC를 두지 않는 규칙의 예외 — windows/system-audio-protocol.ts). 특권 등록은 ready **전에**만 된다.
+// 화면 스킴 localscribe://app도 같은 특권 — standard·secure라 localStorage와 CORS fetch가 된다. 한 호출로 등록한다.
+protocol.registerSchemesAsPrivileged([
+  { scheme: SYSTEM_AUDIO_SCHEME, privileges: SYSTEM_AUDIO_PRIVILEGES },
+  { scheme: APP_SCHEME, privileges: SYSTEM_AUDIO_PRIVILEGES },
+]);
+const systemAudio = createSystemAudioProtocol({
+  allowedOrigins,
+  // localscribe://app의 fetch는 Origin·referrer가 없다 — 호출 프레임은 아래 webRequest 관문이 본다.
+  headerlessOrigin: () => (app.isPackaged ? APP_ORIGIN : null),
+  start: () => startSystemAudio(systemAudioHelperPath(bundleDir("system-audio"))),
+  log: appendSupervisorLog,
+});
+
+/** 같은 데이터로 켜진 앱이 이것뿐이면 true. 이미 있으면 그 앱에 note를 보낸다(`second-instance`). */
+const claimData = (note?: Record<string, unknown>) => app.requestSingleInstanceLock(note);
+/**
+ * 응용 프로그램 폴더 밖에서 켠 앱은 설치할지 먼저 묻는다. `--user-data-dir`로 켠 앱은 시험용이라 묻지 않는다.
+ * 잠금은 ready 뒤에 얻는다 — 얻지 못하면 Chromium이 macOS가 보낸 첫 '열기' 이벤트를 가져가서 ready가 오지 않는다.
+ */
+const installable = app.isPackaged && !app.isInApplicationsFolder() && !app.commandLine.hasSwitch("user-data-dir");
+if (!installable && !claimData()) {
+  app.quit();
+} else {
+  // main의 예외·거부와 Chromium 자식(GPU·유틸리티)의 죽음은 어디에도 남지 않았다.
+  installMainErrorLogging(process, appendSupervisorLog);
+  app.on("child-process-gone", (_event, details) => {
+    const line = describeChildGone(details);
+    if (line !== null) appendSupervisorLog(line);
+  });
+  app.on("second-instance", (_event, _argv, _dir, note) => {
+    // activate와 같은 가드. 'closed'가 창을 내리기 전에도 창은 파괴돼 있을 수 있고
+    // (spawn-guard.ts), 그때 isMinimized()가 동기로 던지면 main의 uncaught exception이다.
+    const w = mainWindow.current();
+    if (w !== null && !w.isDestroyed()) {
+      if (w.isMinimized()) w.restore();
+      w.focus();
+    }
+    // 새 버전이 이 앱의 자리를 바꾸려고 한다 (app/install-offer). ⌘Q와 같은 종료라 녹음·분석 중이면 먼저 묻는다.
+    if (isQuitRequest(note)) {
+      app.focus({ steal: true });
+      app.quit();
+    }
+  });
+
+  // 설치할지 묻는 동안에는 창도 서비스도 없다. Dock 아이콘을 눌러도 띄우지 않고, 끝낼 때 종료 절차도 돌지 않는다.
+  let installing = installable;
+  app.whenReady().then(async () => {
+    if (installable) {
+      const userData = app.getPath("userData");
+      app.focus({ steal: true });
+      const next = await offerInstall({
+        userData,
+        version: app.getVersion(),
+        alone: claimData(),
+        installed: () => installedCopy(),
+        running: () => runningCopy(userData),
+        ask,
+        requestQuit: (copy) => askToQuit(copy, claimData, (pid) => process.kill(pid, "SIGTERM")),
+        alive: processExists,
+        claim: () => claimData(),
+        move: () => moveToApplications(app),
+        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        log: appendSupervisorLog,
+      });
+      if (next === "quit") app.quit();
+      if (next !== "start") return;
+      installing = false;
+    }
+    updates.init();
+    applyPermissionBoundary(allowedOrigins);
+    protocol.handle(SYSTEM_AUDIO_SCHEME, (request) => systemAudio.handle(request));
+    // 시스템 오디오 관문 — 호출 프레임이 허용 origin이 아니면(프레임이 없으면) 처리기에 닿기 전에 끊는다.
+    // webRequest의 이벤트마다 세션당 리스너가 하나뿐이다: onBeforeRequest를 다른 곳에서 또 걸면 이 관문이 조용히 덮인다.
+    session.defaultSession.webRequest.onBeforeRequest({ urls: [`${SYSTEM_AUDIO_SCHEME}://*/*`] }, (details, callback) => {
+      callback({ cancel: !maySystemAudioCaller(details.frame?.url, allowedOrigins()) });
+    });
+    if (app.isPackaged) {
+      const appProtocol = createAppProtocol({
+        root: path.join(process.resourcesPath, "api", "dist", "public"),
+        apiTarget: currentApiTarget,
+        printPdf: async (html) => {
+          try {
+            return await printPdf(html);
+          } catch (e) {
+            appendSupervisorLog(`PDF를 만들지 못했다: ${e instanceof Error ? e.message : String(e)}`);
+            throw e;
+          }
+        },
+      });
+      protocol.handle(APP_SCHEME, (request) => appProtocol.handle(request));
+    }
+    appMenu.setHandlers({
+      onRetry: () => {
+        const w = mainWindow.current();
+        const plan = decideMenuRetry({ quitting: quitCoordinator.isQuitting(), hasWindow: w !== null && !w.isDestroyed() });
+        if (plan === "ignore") return;
+        lifecycle.resetRetries();
+        if (plan === "open-window") openWindow();
+        void lifecycle.start();
+      },
+      onShowStatus: () => statusWindow.open(),
+      onOpenLogs: () => {
+        // 진단 자료를 넘길 길. 실패는 화면이 아니라 supervisor.log에 남긴다 — 열리지 않은 것이 곧 신호다.
+        const dir = path.dirname(logPathOf("supervisor"));
+        try {
+          fs.mkdirSync(dir, { recursive: true });
+        } catch (e) {
+          appendSupervisorLog(`로그 폴더를 만들지 못함 — ${reasonOf(e)}`);
+          return;
+        }
+        void shell
+          .openPath(dir)
+          .then((err) => {
+            if (err) appendSupervisorLog(`로그 폴더를 열지 못함 — ${err}`);
+          })
+          .catch((e: unknown) => appendSupervisorLog(`로그 폴더를 열지 못함 — ${reasonOf(e)}`));
+      },
+      onCheckForUpdates: () => updates.manualCheck(),
+      onToggleMeetingDetection: (on) => {
+        detectionStore.setEnabled(on);
+        detectionControl.setEnabled(on);
+        appMenu.refresh();
+      },
+      onRestore: () => {
+        void (async () => {
+          const layout = pgLayout(app.getPath("userData"));
+          // 메뉴 활성과 **같은** 판정을 다시 본다 — 메뉴를 그린 뒤 상태가 바뀌었을 수 있다.
+          if (!restoreAllowedNow()) return;
+          const snaps = restorableSnapshots(layout.snapshots, PG_MAJOR);
+          const d = confirmRestoreDialog(snaps, localTime);
+          const w = mainWindow.current();
+          const target = w !== null && !w.isDestroyed() ? w : null;
+          const { response } = await modals.track(target === null ? dialog.showMessageBox(d.options) : dialog.showMessageBox(target, d.options));
+          const sid = d.choices[response] ?? null;
+          if (sid === null) return;
+          quitCoordinator.requestRestore(sid);
+          app.quit();
+        })().catch((e: unknown) => appendSupervisorLog(`되돌리기 시작 중 예외 — ${reasonOf(e)}`));
+      },
+    });
+    appMenu.refresh();
+    powerMonitor.on("suspend", () => detectionControl.suspend("sleep"));
+    powerMonitor.on("resume", () => detectionControl.resume("sleep"));
+    screen.on("display-removed", () => pillWindow.refit());
+    screen.on("display-metrics-changed", () => pillWindow.refit());
+    detectionControl.setEnabled(detectionStore.enabled());
+    openWindow();
+    await lifecycle.start();
+  });
+
+  // macOS 관례. 창을 닫아도 앱과 서비스는 계속 돈다 — 긴 전사가 창을 닫아도 이어진다.
+  // Dock에 남으므로 "껐다고 생각했는데 돌고 있다"는 상태는 아니다.
+  app.on("window-all-closed", () => {
+    // 의도적으로 app.quit()을 부르지 않는다.
+  });
+
+  app.on("activate", () => {
+    if (installing) return;
+    const w = mainWindow.current();
+    if (w !== null && !w.isDestroyed()) {
+      w.show();
+      w.focus();
+      return;
+    }
+    // 마무리 중에는 새 창을 만들지 않는다. 자식은 어차피 되살아나지 않지만(spawn-guard가
+    // quitting을 본다) "종료 중"인 앱에 준비 화면을 단 창이 뜨고, 그 창이 win이 되어
+    // showQuitting·stopRecording의 대상까지 바뀐다. 있는 창을 앞으로 보내는 위 갈래는 둔다.
+    if (quitCoordinator.isQuitting()) return;
+    const opened = openWindow();
+    const mine = lifecycle.generation();
+    // 서비스가 이미 떠 있으면 화면만 다시 붙인다(게이트가 내려가 있으면 openWindowFlow가 start를 부를 수 있다)
+    // — 다만 **셸 화면을 먼저 건다.** 그러지 않으면
+    // reattachWindow가 loadURL에 닿을 때까지 창이 빈 흰 화면이고(dev에서 Vite가 죽어 있으면
+    // rendererTarget이 재기동 + waitForReady의 30초를 통째로 그렇게 돈다), 지금 서비스가 어떤
+    // 상태인지도 보이지 않는다. showShell이 래치도 같이 내려 app/status-feed의 render가 이 창을 다시
+    // 그릴 수 있게 된다.
+    // 순서와 실패 경로는 window-flow.ts가 정한다. 잎(loadFile·loadURL·대화상자)만 여기 있다.
+    // 감독자가 없는 경우(기동이 감독자를 세우기 전에 접혔다)의 복구도 거기서 정한다.
+    void openWindowFlow({
+      // 감독자 없이 던진 실패(가드 거부 등)는 shellStatusOf가 빈 "준비 중"으로 그린다 — 원인과 "다시 시도" 안내를 다시 그린다.
+      showShell: () =>
+        showShell(
+          opened,
+          lifecycle.supervisor() === null && lifecycle.lastStartFailure() !== null
+            ? { state: "failed", detail: failureDetail(tr("앱을 시작하지 못했습니다"), reasonOf(lifecycle.lastStartFailure())), logPath: logPathOf("supervisor") }
+            : shellStatusOf(),
+        ),
+      readyToAttach: () => gateUp(lifecycle.supervisor()?.statuses() ?? null),
+      start: lifecycle.start,
+      attach: () => reattachWindow(mine),
+      onFailure: (e) => lifecycle.reportFailure(mine, tr("창을 다시 붙이지 못했습니다"), e),
+      autoRetryAllowed: () => mayAutoRetry(lifecycle.supervisor()?.statuses() ?? null, lifecycle.lastStartFailure() ?? undefined),
+    }).catch((e: unknown) => {
+      // 실패 처리 자체가 거부하면 여기서 멈춘다 — void 프라미스의 거부는 Electron main의
+      // uncaught exception이 되고, 하필 화면이 이미 잘못된 순간에 난다.
+      appendSupervisorLog(`창을 다시 붙이는 중 예외 — ${reasonOf(e)}`);
+    });
+  });
+
+  app.on("before-quit", (event) => {
+    if (!installing) quitCoordinator.onBeforeQuit(() => event.preventDefault());
+  });
+}

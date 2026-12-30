@@ -1,0 +1,27 @@
+/**
+ * API 핸들에서 시작한 모양이라 아래 주석이 NestJS를 예로 든다.
+ */
+export interface ProcessHandle {
+  readonly pid: number | undefined;
+  alive(): boolean;
+  stderrTail(): string;
+  /**
+   * stdout 꼬리. NestJS 기본 ConsoleLogger는 `.error()`만 stderr로 보내고
+   * `.log`/`.warn`/`.debug`/`.verbose`는 전부 stdout에 쓴다(실측,
+   * @nestjs/common의 console-logger.service.js). database.service.ts의 미적용
+   * 마이그레이션 경고는 `.warn()`이라 stderrTail()로는 절대 보이지 않는다 — 그런
+   * advisory 판정은 이 꼬리를 읽어야 한다.
+   *
+   * stderrTail과 합치면 평범한 stdout 로그 한 줄이
+   * lastMeaningfulLine·isAddrInUse·`database unreachable` 판정(모두 "실패의 원인"을
+   * stderr에서 찾는다는 전제로 쓰였다)을 오염시켜, 실패 화면이 엉뚱한 원인을 말하게 된다.
+   */
+  stdoutTail(): string;
+  exitCode(): number | null;
+  /**
+   * 종료 알림. ready 뒤에 죽는 경우를 화면에 알리려면 이게 있어야 한다.
+   * 등록과 종료가 경쟁하면 ready 직후 죽은 프로세스를 감독자가 영영 못 본다.
+   */
+  onExit(listener: (code: number) => void): void;
+  stop(graceMs: number): Promise<void>;
+}

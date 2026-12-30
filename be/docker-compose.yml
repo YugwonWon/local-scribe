@@ -1,0 +1,37 @@
+# Dev infra for LocalScribe backend. Brings up ONLY Postgres (pgvector + pg_bigm);
+# the API, ML worker, and embed service run on the host.
+# Migrations are NOT run here — apply them on the host with `pnpm be:migrate`
+# so migrate.ts + the _migrations table stay the single source of truth.
+#
+# The project name is pinned below with `name:` instead of being derived from
+# this file's directory, so `pnpm db:up` and a bare `docker compose up` inside
+# be/ land on the same project (`localscribe`) and the same `localscribe_pgdata` volume.
+# Renaming it orphans that volume.
+name: localscribe
+
+services:
+  postgres:
+    build:
+      context: ./docker/postgres-bigm
+    # Same tag test/db.ts (Testcontainers) expects, so
+    # `docker compose build` doubles as the image build for those.
+    image: localscribe/postgres-bigm:pg16
+    container_name: localscribe-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: localscribe
+    ports:
+      # loopback만 — 기본 비밀번호라 LAN에 열면 안 된다. 쓰는 쪽(be·worker·desktop 디버그 DB)은 모두 localhost다.
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d localscribe"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:

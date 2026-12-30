@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <!-- 원인 문구에는 서브프로세스 stderr가 들어오므로 글자로만 넣는 것(textContent)이 첫 겹이고
+         이것이 둘째 겹이다: 이 파일의 인라인 스크립트·스타일 **하나씩만** 해시로 허용하고, 그 밖의 스크립트
+         (주입된 onerror= 같은 인라인 핸들러 포함)·원격 자원·이미지·폼 전송은 전부 막는다. 스크립트나
+         스타일을 한 글자라도 고치면 해시를 다시 계산해야 한다 — tests/windows/shell-html.test.ts가 어긋남을 잡는다.
+         임베더가 실행하는 스크립트(main의 executeJavaScript)는 script-src를 거치지 않는다고 본다 — headless
+         Chrome에서 CDP Runtime.evaluate로 이 정책 아래 렌더를 확인했고, Electron에서의 확인은 packaged 점검 몫이다.
+
+         버튼은 "서비스 다시 시작" 하나다. **그래도 렌더러 → main 채널은 만들지 않는다**:
+         preload도 IPC도 없고, 버튼은 main이 거는 next() 호출의 **반환값**으로만 밖에 나간다. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-oq71rI3kZo5JaTKclJL4JRawaVor0qZKG4NU0k0HQHg='; style-src 'sha256-UO4tesa2zgyiyTTWSKxvrCkkoJi9B+a/P8FwUx2TwcU='; base-uri 'none'; form-action 'none'" />
+    <title>LocalScribe</title>
+    <style>
+      /* 색·서체는 fe/src/index.css의 토큰을 **같은 이름으로** 옮겨 적는다(셸 페이지는 CSP상 fe의 CSS를
+         불러올 수 없다). 값이 어긋나면 tests/windows/shell-html.test.ts가 잡는다 — :root 밖에 색을 직접
+         적지 않는다. 다크는 아래 @media 블록이 fe의 .dark 값으로 덮는다. 이 창은 file://이라 앱의 localStorage를
+         못 읽으므로 macOS 설정만 따른다 — 앱 안에서 테마를 직접 고른 사람은 붙는 순간 한 번 바뀔 수 있다. */
+      :root {
+        color-scheme: light;
+        --surface-app: #ffffff;
+        --surface-card: #ffffff;
+        --surface-hover: #eeeee9;
+        --text-primary: #171714;
+        --text-secondary: #45453f;
+        --text-faint: #85857b;
+        --text-on-accent: #ffffff;
+        --border-default: #e4e4de;
+        --border-strong: #d2d2ca;
+        --accent-solid: #1c1c19;
+        --accent-solid-hover: #3a3a34;
+        --accent-3: #ffe95c;
+        --gray-2: #f5f5f2;
+        --green-9: #12a150;
+        --amber-9: #dd6b10;
+        --red-9: #d93636;
+        --radius-sm: 6px;
+        --font-sans: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", system-ui, sans-serif;
+        --font-mono: ui-monospace, "SF Mono", "Menlo", monospace;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          color-scheme: dark;
+          --surface-app: #191917;
+          --surface-card: #191917;
+          --surface-hover: #272724;
+          --text-primary: #f2f2eb;
+          --text-secondary: #c9c9bf;
+          --text-faint: #83837a;
+          --text-on-accent: #171714;
+          --border-default: #32322e;
+          --border-strong: #42423c;
+          --accent-solid: #f2e03c;
+          --accent-solid-hover: #fbee75;
+          --accent-3: #5a521b;
+          --gray-2: #141412;
+          --green-9: #12a150;
+          --amber-9: #ea7b20;
+          --red-9: #d93636;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0; padding: 20px 24px 24px;
+        font: 13px/1.55 var(--font-sans);
+        background: var(--surface-app); color: var(--text-primary);
+        -webkit-font-smoothing: antialiased;
+      }
+      header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+      h1 { font-size: 15px; font-weight: 600; margin: 0; }
+      h2 {
+        margin: 20px 0 0; font-size: 11px; font-weight: 600; letter-spacing: 0.04em;
+        text-transform: uppercase; color: var(--text-secondary);
+      }
+      .meta { margin: 0; font-size: 12px; color: var(--text-secondary); }
+      #notices { margin: 14px 0 0; padding: 0; list-style: none; }
+      #notices li {
+        padding: 8px 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm);
+        font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
+      }
+      #notices li + li { margin-top: 6px; }
+      #rows, #models { margin: 8px 0 0; padding: 0; list-style: none; border-top: 1px solid var(--border-default); }
+      .row { padding: 12px 0; border-bottom: 1px solid var(--border-default); }
+      .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .name { font-weight: 600; }
+      .badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+      .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-faint); flex: none; }
+      .row[data-tone="ok"] .dot { background: var(--green-9); }
+      .row[data-tone="warn"] .dot { background: var(--amber-9); }
+      .row[data-tone="fail"] .dot { background: var(--red-9); }
+      .notes { font-size: 12px; color: var(--text-secondary); }
+      button {
+        flex: none; font: inherit; font-size: 12px; font-weight: 500; padding: 3px 10px;
+        border-radius: var(--radius-sm); border: 1px solid var(--border-default);
+        background: var(--surface-card); color: var(--text-primary); cursor: default; outline: none;
+      }
+      button:hover:not(:disabled) { border-color: var(--border-strong); background: var(--gray-2); }
+      button:focus-visible, input:focus-visible { box-shadow: 0 0 0 2px var(--accent-solid), 0 0 0 5px var(--accent-3); }
+      button:disabled { opacity: 0.45; }
+      .act { margin-left: auto; display: inline-flex; gap: 6px; }
+      /* 원인은 여러 줄이다(zod 검증 실패, 파이썬 트레이스백). 줄바꿈을 살리되 긴 줄은 접고,
+         화면을 다 먹지 않게 높이를 묶는다 — 전문은 로그 파일에 있다. */
+      .cause {
+        margin: 8px 0 0; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--surface-hover);
+        font: 11.5px/1.5 var(--font-mono);
+        white-space: pre-wrap; overflow-wrap: anywhere;
+        max-height: calc(16lh + 16px); overflow-y: auto;
+      }
+      .hint { margin: 6px 0 0; font-size: 12px; }
+      .warning { margin: 6px 0 0; font-size: 12px; }
+      .warning::before { content: ""; display: inline-block; width: 3px; height: 0.9em; margin-right: 6px; background: var(--amber-9); vertical-align: -1px; }
+      .command { margin: 6px 0 0; font-size: 12px; }
+      .command code { font-family: var(--font-mono); user-select: all; }
+      .log { margin: 4px 0 0; font-size: 11.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
+      .foot { margin: 14px 0 0; font-size: 12px; color: var(--text-secondary); }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1 id="title"></h1>
+      <p class="meta" id="updated"></p>
+    </header>
+    <ul id="notices" hidden></ul>
+    <ul id="rows"></ul>
+    <h2 id="models-title" hidden></h2>
+    <ul id="models" hidden></ul>
+    <p class="foot" id="foot"></p>
+    <script>
+      // main이 executeJavaScript로 부른다 (main → 렌더러 한 방향). 이 페이지가 main을
+      // 부르는 경로는 없다: preload도 IPC도 없고, 버튼이 만든 동작은 main이 건 next()의 **반환값**으로만
+      // 나간다.
+      //
+      // 받는 문자열에는 서브프로세스 stderr가 들어 있다. **전부 textContent로만 넣는다.**
+      // HTML로 해석하는 싱크(innerHTML·insertAdjacentHTML·outerHTML·document.write)를 쓰지
+      // 않는다 — tests/windows/shell-html.test.ts가 이 파일의 스크립트를 그 싱크가 던지는 DOM에서 돌린다.
+      (function () {
+        const english = new URLSearchParams(location.search).get("lang") === "en";
+        const say = (ko, en) => (english ? en : ko);
+        const put = (id, text) => (document.getElementById(id).textContent = text);
+        document.documentElement.lang = english ? "en" : "ko";
+        document.title = say("서비스 상태", "Service status");
+        put("title", document.title);
+        put("updated", say("상태를 기다리고 있습니다.", "Waiting for the status."));
+        put("models-title", say("모델 준비", "Models"));
+        put(
+          "foot",
+          say(
+            "멈춘 서비스는 이 창의 “서비스 다시 시작”이나 메뉴의 서비스 > 다시 시도로 다시 띄울 수 있습니다.",
+            "To start a stopped service again, use “Restart service” here or Status > Retry in the menu.",
+          ),
+        );
+
+        const queue = [];
+        const waiters = [];
+
+        function emit(action) {
+          const waiter = waiters.shift();
+          if (waiter) waiter(action);
+          else queue.push(action);
+        }
+
+        function el(tag, className, text) {
+          const node = document.createElement(tag);
+          if (className) node.className = className;
+          if (text !== undefined) node.textContent = text;
+          return node;
+        }
+
+        /** 한 번 누르면 잠근다. 다음 렌더가 main이 정한 모양으로 다시 그린다. */
+        function button(label, disabled, action) {
+          const b = el("button", "", label);
+          b.disabled = disabled === true;
+          b.addEventListener("click", function () {
+            if (b.disabled) return;
+            b.disabled = true;
+            emit(action);
+          });
+          return b;
+        }
+
+        function explain(item, r) {
+          if (typeof r.cause === "string") item.append(el("pre", "cause", r.cause));
+          if (typeof r.hint === "string") item.append(el("p", "hint", say("해결: ", "Fix: ") + r.hint));
+          if (typeof r.warning === "string") item.append(el("p", "warning", say("주의: ", "Note: ") + r.warning));
+        }
+
+        /** 버튼과, 비활성일 때 그 까닭. 회색 버튼만 두면 "앱이 멈췄다"로 읽힌다. */
+        function restartInto(head, item, restart) {
+          if (!restart) return;
+          const act = el("span", "act");
+          act.append(button(restart.label, restart.disabled, { kind: "restart", service: restart.service }));
+          head.append(act);
+          if (typeof restart.note === "string") item.append(el("p", "notes", restart.note));
+        }
+
+        function row(r) {
+          const item = el("li", "row");
+          item.dataset.tone = r.tone;
+          const head = el("div", "head");
+          head.append(el("span", "name", r.name));
+          const badge = el("span", "badge");
+          badge.append(el("span", "dot"), el("span", "state", r.state));
+          head.append(badge);
+          if (r.notes.length > 0) head.append(el("span", "notes", r.notes.join(" · ")));
+          restartInto(head, item, r.restart);
+          item.append(head);
+          explain(item, r);
+          if (typeof r.command === "string") {
+            const p = el("p", "command", say("디버깅 접속: ", "Debug connection: "));
+            p.append(el("code", "", r.command));
+            item.append(p);
+          }
+          item.append(el("p", "log", say("로그: ", "Log: ") + r.log));
+          return item;
+        }
+
+        function model(m) {
+          const item = el("li", "row");
+          item.dataset.tone = m.tone;
+          const head = el("div", "head");
+          head.append(el("span", "name", m.key));
+          const badge = el("span", "badge");
+          badge.append(el("span", "dot"), el("span", "state", m.state));
+          head.append(badge);
+          if (m.notes.length > 0) head.append(el("span", "notes", m.notes.join(" · ")));
+          restartInto(head, item, m.restart);
+          item.append(head);
+          explain(item, m);
+          return item;
+        }
+
+        window.__localscribe_services = {
+          next: function () {
+            if (queue.length > 0) return Promise.resolve(queue.shift());
+            return new Promise(function (resolve) {
+              waiters.push(resolve);
+            });
+          },
+        };
+
+        window.__localscribe_render = function (view) {
+          const notices = document.getElementById("notices");
+          notices.replaceChildren(...view.notices.map((text) => el("li", "", text)));
+          notices.hidden = view.notices.length === 0;
+          document.getElementById("rows").replaceChildren(...view.rows.map(row));
+
+          const models = view.models || [];
+          const list = document.getElementById("models");
+          list.replaceChildren(...models.map(model));
+          list.hidden = models.length === 0;
+          document.getElementById("models-title").hidden = models.length === 0;
+
+          // 창이 살아 있는지 사람이 알 수 있게 한다 — degraded가 ok로 돌아오기를 기다리는 사람은
+          // "안 바뀐 것"과 "안 갱신된 것"을 구분해야 한다.
+          put(
+            "updated",
+            say("마지막 갱신 ", "Updated ") + new Date().toLocaleTimeString(say("ko-KR", "en-US")),
+          );
+        };
+      })();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,12 @@
+/**
+ * Worklet 종료 프로토콜. 메인 스레드와 Worklet이 같은 MessagePort로 주고받는
+ * 메시지 타입만 담는다 — 둘 다 이 파일을 import해서 값을 복제하지 않는다.
+ */
+
+export type WorkletCommand = { type: "begin" } | { type: "flush" };
+
+export type WorkletEvent =
+  | { type: "ready" }
+  | { type: "begun" }
+  | { type: "pcm"; pcm: ArrayBuffer }
+  | { type: "flushed" };
